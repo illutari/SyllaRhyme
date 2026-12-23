@@ -8,9 +8,10 @@ use std::collections::HashMap;
 
 use phonetik::Phonetik;
 
-use self::overrides::RhymeOverrides;
+use self::overrides::{CustomRhymeKind, RhymeOverrides};
 use self::rhymes::{
-    RhymeGroup, RhymeScope, RhymeStrength, RhymeSuggestion, detect_rhyme_groups, suggest_rhymes,
+    RhymeGroup, RhymeScope, RhymeStrength, RhymeSuggestion, classify_active_rhyme_pair,
+    detect_rhyme_groups, estimate_custom_rhyme_kind, suggest_rhymes,
 };
 use self::syllables::{ResolvedWord, resolve_word};
 use self::tokenizer::{LineSpan, WordToken, normalize_word, tokenize_document};
@@ -169,6 +170,36 @@ impl PhoneticEngine {
             rhyme_groups,
             total_syllables,
         }
+    }
+
+    pub fn classify_rhyme_pair(
+        &mut self,
+        word_a: &str,
+        word_b: &str,
+        overrides: &RhymeOverrides,
+        include_slant: bool,
+    ) -> Option<RhymeStrength> {
+        let norm_a = normalize_word(word_a);
+        let norm_b = normalize_word(word_b);
+        let res_a = self.resolve(&norm_a);
+        let res_b = self.resolve(&norm_b);
+        classify_active_rhyme_pair(
+            &self.inner,
+            &norm_a,
+            &res_a,
+            &norm_b,
+            &res_b,
+            overrides,
+            include_slant,
+        )
+    }
+
+    pub fn estimate_rhyme_kind(&mut self, word_a: &str, word_b: &str) -> CustomRhymeKind {
+        let norm_a = normalize_word(word_a);
+        let norm_b = normalize_word(word_b);
+        let res_a = self.resolve(&norm_a);
+        let res_b = self.resolve(&norm_b);
+        estimate_custom_rhyme_kind(&self.inner, &res_a, &res_b)
     }
 
     pub fn suggest_rhymes_for_word(
@@ -457,5 +488,72 @@ Dark night";
                 );
             }
         }
+    }
+
+    #[test]
+    fn custom_add_and_remove_rhyme_pairs_classify_and_highlight() {
+        let mut engine = PhoneticEngine::new();
+        let mut overrides = RhymeOverrides::default();
+
+        // "light" (AY T) and "life" (AY F) share stressed vowel -> auto-classified as Near.
+        assert_eq!(
+            engine.classify_rhyme_pair("light", "life", &overrides, true),
+            None
+        );
+        let kind = engine.estimate_rhyme_kind("light", "life");
+        assert_eq!(kind, CustomRhymeKind::Near);
+
+        // Adding the pair makes them register in pair check, document highlight, and popup suggestions!
+        overrides.add_custom_rhyme("light", "life", kind);
+        assert_eq!(
+            engine.classify_rhyme_pair("light", "life", &overrides, true),
+            Some(RhymeStrength::Slant)
+        );
+        let doc = engine.analyze_document(
+            "Hold the light\nKeep your life",
+            &overrides,
+            RhymeScope::Stanza,
+            true,
+        );
+        let g_light = doc
+            .words
+            .iter()
+            .find(|w| w.token.normalized == "light")
+            .unwrap()
+            .rhyme_group;
+        let g_life = doc
+            .words
+            .iter()
+            .find(|w| w.token.normalized == "life")
+            .unwrap()
+            .rhyme_group;
+        assert!(g_light.is_some() && g_light == g_life);
+
+        let (_, sugs) = engine.suggest_rhymes_for_word("light", &overrides, true, 40);
+        assert!(sugs.iter().any(|s| s.word == "life" && s.kind_label == "near"));
+
+        // Removing the pair immediately stops highlighting and excludes it from suggestions.
+        overrides.remove_rhyme_pair("light", "life");
+        assert_eq!(
+            engine.classify_rhyme_pair("light", "life", &overrides, true),
+            None
+        );
+        let doc_after = engine.analyze_document(
+            "Hold the light\nKeep your life",
+            &overrides,
+            RhymeScope::Stanza,
+            true,
+        );
+        assert!(doc_after.rhyme_groups.is_empty());
+
+        // Distant pair -> Slant; exact phonetic rhyme -> Perfect.
+        assert_eq!(
+            engine.estimate_rhyme_kind("face", "cloud"),
+            CustomRhymeKind::Slant
+        );
+        assert_eq!(
+            engine.estimate_rhyme_kind("face", "pace"),
+            CustomRhymeKind::Perfect
+        );
     }
 }

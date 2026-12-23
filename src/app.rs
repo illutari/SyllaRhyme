@@ -14,8 +14,9 @@ use crate::phonetics::{DocumentAnalysis, PhoneticEngine};
 use crate::theme::{Palette, apply_theme};
 use crate::ui::editor::{EditorAction, show_editor};
 use crate::ui::popup::{
-    ContextMenuAction, InsertMode, PopupOutcome, RhymePopupState, WordContextMenu, fallback_anchor,
-    handle_popup_keyboard, show_rhyme_popup, show_word_context_menu,
+    ContextMenuAction, InsertMode, PinnedWordRelation, PopupOutcome, RhymePopupState,
+    WordContextMenu, fallback_anchor, handle_popup_keyboard, show_rhyme_popup,
+    show_word_context_menu,
 };
 use crate::ui::status_bar::{StatusBarAction, show_status_bar};
 
@@ -67,6 +68,12 @@ pub struct SyllaRhymeApp {
     pending_confirm: Option<PendingAction>,
     allow_close: bool,
     status_toast: Option<(String, Instant)>,
+
+    applied_dark_theme: Option<bool>,
+    #[cfg(target_os = "linux")]
+    min_frame_time: Duration,
+    #[cfg(target_os = "linux")]
+    last_frame_end: Option<Instant>,
 }
 
 impl SyllaRhymeApp {
@@ -130,6 +137,11 @@ impl SyllaRhymeApp {
             pending_confirm: None,
             allow_close: false,
             status_toast,
+            applied_dark_theme: None,
+            #[cfg(target_os = "linux")]
+            min_frame_time: detect_linux_frame_interval(),
+            #[cfg(target_os = "linux")]
+            last_frame_end: None,
         }
     }
 
@@ -675,7 +687,7 @@ impl eframe::App for SyllaRhymeApp {
             return;
         }
 
-        let palette = apply_theme(ctx, self.config.theme);
+        let palette = apply_theme(ctx, self.config.theme, &mut self.applied_dark_theme);
         self.update_window_title(ctx);
         self.ensure_analysis_fresh();
 
@@ -779,13 +791,37 @@ impl eframe::App for SyllaRhymeApp {
                     word_idx,
                     screen_pos,
                 } => {
-                    if let Some(word) = self.analysis.words.get(word_idx) {
+                    if let Some(word) = self.analysis.words.get(word_idx).cloned() {
+                        let pinned_relation = self.pinned_target.as_ref().and_then(|pinned| {
+                            if pinned.normalized == word.token.normalized {
+                                return None;
+                            }
+                            let currently_rhymes = self
+                                .engine
+                                .classify_rhyme_pair(
+                                    &pinned.raw_word,
+                                    &word.token.raw,
+                                    &self.overrides,
+                                    self.config.include_slant_rhymes,
+                                )
+                                .is_some();
+                            let suggested_kind = self
+                                .engine
+                                .estimate_rhyme_kind(&pinned.raw_word, &word.token.raw);
+                            Some(PinnedWordRelation {
+                                pinned_raw: pinned.raw_word.clone(),
+                                currently_rhymes,
+                                suggested_kind,
+                            })
+                        });
+
                         self.rhyme_popup = None;
                         self.context_menu = Some(WordContextMenu {
                             word_idx,
-                            raw_word: word.token.raw.clone(),
+                            raw_word: word.token.raw,
                             syllables: word.syllables,
-                            stress_display: word.stress_display.clone(),
+                            stress_display: word.stress_display,
+                            pinned_relation,
                             screen_pos,
                             opened_this_frame: true,
                         });
@@ -808,6 +844,36 @@ impl eframe::App for SyllaRhymeApp {
                 ContextMenuAction::Close => {}
                 ContextMenuAction::TogglePin => {
                     self.toggle_pin_word_idx(menu.word_idx);
+                    self.request_editor_focus = true;
+                }
+                ContextMenuAction::AddCustomRhyme(kind) => {
+                    if let Some(pinned) = self.pinned_target.clone() {
+                        let clicked_norm = normalize_word(&menu.raw_word);
+                        self.overrides
+                            .add_custom_rhyme(&pinned.normalized, &clicked_norm, kind);
+                        self.overrides.save();
+                        self.analysis_dirty = true;
+                        self.set_toast(format!(
+                            "Added \"{}\" as {} rhyme for \"{}\"",
+                            menu.raw_word,
+                            kind.label(),
+                            pinned.raw_word
+                        ));
+                    }
+                    self.request_editor_focus = true;
+                }
+                ContextMenuAction::RemoveRhymePair => {
+                    if let Some(pinned) = self.pinned_target.clone() {
+                        let clicked_norm = normalize_word(&menu.raw_word);
+                        self.overrides
+                            .remove_rhyme_pair(&pinned.normalized, &clicked_norm);
+                        self.overrides.save();
+                        self.analysis_dirty = true;
+                        self.set_toast(format!(
+                            "Removed \"{}\" from \"{}\" rhymes",
+                            menu.raw_word, pinned.raw_word
+                        ));
+                    }
                     self.request_editor_focus = true;
                 }
                 ContextMenuAction::SuggestRhymesAtCaret => {
@@ -847,7 +913,77 @@ impl eframe::App for SyllaRhymeApp {
 
         // 7. Unsaved changes modal (if pending).
         self.show_unsaved_dialog(ctx, &palette);
+
+        // 8. On Linux (where `vsync: false` prevents Wayland hidden-workspace deadlocks),
+        // pace active repaints to the display's native refresh rate so hover/scroll/selection
+        // bursts never spin at thousands of FPS and trigger GPU coil whine.
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(prev) = self.last_frame_end {
+                let elapsed = prev.elapsed();
+                if elapsed < self.min_frame_time {
+                    std::thread::sleep(self.min_frame_time - elapsed);
+                }
+            }
+            self.last_frame_end = Some(Instant::now());
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_frame_interval() -> Duration {
+    let hz = detect_hyprland_refresh_hz()
+        .or_else(detect_sway_refresh_hz)
+        .unwrap_or(60.0)
+        .clamp(30.0, 240.0);
+    Duration::from_secs_f64(1.0 / hz)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_hyprland_refresh_hz() -> Option<f64> {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let output = std::process::Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let monitors = val.as_array()?;
+    // Prefer the currently focused monitor's refresh rate, else fall back to the highest active one.
+    let focused_hz = monitors
+        .iter()
+        .find(|m| m.get("focused").and_then(|v| v.as_bool()) == Some(true))
+        .and_then(|m| m.get("refreshRate"))
+        .and_then(|v| v.as_f64());
+    focused_hz.or_else(|| {
+        monitors
+            .iter()
+            .filter_map(|m| m.get("refreshRate").and_then(|v| v.as_f64()))
+            .fold(None, |acc: Option<f64>, r| Some(acc.map_or(r, |a| a.max(r))))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn detect_sway_refresh_hz() -> Option<f64> {
+    std::env::var_os("SWAYSOCK")?;
+    let output = std::process::Command::new("swaymsg")
+        .args(["-t", "get_outputs"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let outputs = val.as_array()?;
+    let focused_mhz = outputs
+        .iter()
+        .find(|o| o.get("focused").and_then(|v| v.as_bool()) == Some(true))
+        .and_then(|o| o.get("current_mode"))
+        .and_then(|m| m.get("refresh"))
+        .and_then(|v| v.as_f64());
+    focused_mhz.map(|mhz| mhz / 1000.0)
 }
 
 fn char_to_byte_idx(text: &str, char_idx: usize) -> usize {

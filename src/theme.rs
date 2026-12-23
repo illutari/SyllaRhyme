@@ -99,8 +99,13 @@ impl Palette {
     }
 }
 
-/// Apply the selected theme to `egui::Context` and return the matching [`Palette`].
-pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
+/// Resolve the active [`Palette`] for `mode`, and only push `egui::Visuals` to `ctx`
+/// when the effective dark/light state has changed (avoiding per-frame style churn).
+pub fn apply_theme(
+    ctx: &egui::Context,
+    mode: ThemeMode,
+    applied_dark: &mut Option<bool>,
+) -> Palette {
     let use_dark = match mode {
         ThemeMode::Dark => true,
         ThemeMode::Light => false,
@@ -113,26 +118,30 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
         Palette::light()
     };
 
-    let mut visuals = if use_dark {
-        Visuals::dark()
-    } else {
-        Visuals::light()
-    };
+    if *applied_dark != Some(use_dark) {
+        let mut visuals = if use_dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        };
 
-    visuals.panel_fill = palette.canvas_bg;
-    visuals.window_fill = palette.popup_bg;
-    visuals.extreme_bg_color = palette.canvas_bg;
-    visuals.faint_bg_color = palette.bar_bg;
-    visuals.override_text_color = Some(palette.text_primary);
-    visuals.selection.bg_fill = palette.selection_bg;
-    visuals.selection.stroke = Stroke::new(1.5_f32, palette.accent);
-    visuals.window_corner_radius = CornerRadius::same(8);
-    visuals.window_stroke = Stroke::new(1.0_f32, palette.hairline);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.hairline);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
-    visuals.widgets.active.corner_radius = CornerRadius::same(5);
+        visuals.panel_fill = palette.canvas_bg;
+        visuals.window_fill = palette.popup_bg;
+        visuals.extreme_bg_color = palette.canvas_bg;
+        visuals.faint_bg_color = palette.bar_bg;
+        visuals.override_text_color = Some(palette.text_primary);
+        visuals.selection.bg_fill = palette.selection_bg;
+        visuals.selection.stroke = Stroke::new(1.5_f32, palette.accent);
+        visuals.window_corner_radius = CornerRadius::same(8);
+        visuals.window_stroke = Stroke::new(1.0_f32, palette.hairline);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.hairline);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
+        visuals.widgets.active.corner_radius = CornerRadius::same(5);
 
-    ctx.set_visuals(visuals);
+        ctx.set_visuals(visuals);
+        *applied_dark = Some(use_dark);
+    }
+
     palette
 }

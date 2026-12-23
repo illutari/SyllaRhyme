@@ -3,6 +3,7 @@ use eframe::egui::{
     Order, Pos2, Rect, ScrollArea, Sense, Stroke, Vec2,
 };
 
+use crate::phonetics::overrides::CustomRhymeKind;
 use crate::phonetics::rhymes::{RhymeStrength, RhymeSuggestion};
 use crate::theme::Palette;
 
@@ -644,6 +645,14 @@ fn tiny_row_action(
     resp.clicked()
 }
 
+/// Relationship between the right-clicked word and the currently pinned target word.
+#[derive(Debug, Clone)]
+pub struct PinnedWordRelation {
+    pub pinned_raw: String,
+    pub currently_rhymes: bool,
+    pub suggested_kind: CustomRhymeKind,
+}
+
 /// Right-click context menu for any word in the document (never moves the caret).
 #[derive(Debug, Clone)]
 pub struct WordContextMenu {
@@ -651,6 +660,7 @@ pub struct WordContextMenu {
     pub raw_word: String,
     pub syllables: usize,
     pub stress_display: Option<String>,
+    pub pinned_relation: Option<PinnedWordRelation>,
     pub screen_pos: Pos2,
     pub opened_this_frame: bool,
 }
@@ -660,6 +670,8 @@ pub enum ContextMenuAction {
     None,
     SuggestRhymesAtCaret,
     TogglePin,
+    AddCustomRhyme(CustomRhymeKind),
+    RemoveRhymePair,
     Close,
 }
 
@@ -671,13 +683,22 @@ pub fn show_word_context_menu(
 ) -> ContextMenuAction {
     let mut action = ContextMenuAction::None;
     let screen = ctx.content_rect();
-    let menu_w = 246.0_f32;
+    let menu_w = if menu.pinned_relation.is_some() {
+        288.0_f32
+    } else {
+        246.0_f32
+    };
+    let est_h = if menu.pinned_relation.is_some() {
+        166.0_f32
+    } else {
+        130.0_f32
+    };
     let mut pos = menu.screen_pos + Vec2::new(2.0, 2.0);
     if pos.x + menu_w > screen.max.x - 10.0 {
         pos.x = (screen.max.x - menu_w - 10.0).max(10.0);
     }
-    if pos.y + 130.0 > screen.max.y - 30.0 {
-        pos.y = (screen.max.y - 140.0).max(10.0);
+    if pos.y + est_h > screen.max.y - 30.0 {
+        pos.y = (screen.max.y - est_h - 10.0).max(10.0);
     }
 
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -723,7 +744,7 @@ pub fn show_word_context_menu(
 
                     let suggest_label =
                         format!("Suggest rhymes for \"{}\" (at cursor)", menu.raw_word);
-                    if menu_row_button(ui, &suggest_label, palette) {
+                    if menu_row_button(ui, &suggest_label, palette.text_primary, palette) {
                         action = ContextMenuAction::SuggestRhymesAtCaret;
                     }
 
@@ -732,8 +753,38 @@ pub fn show_word_context_menu(
                     } else {
                         format!("Pin \"{}\" as target (Ctrl+Space)", menu.raw_word)
                     };
-                    if menu_row_button(ui, &pin_label, palette) {
+                    if menu_row_button(ui, &pin_label, palette.text_primary, palette) {
                         action = ContextMenuAction::TogglePin;
+                    }
+
+                    if let Some(rel) = &menu.pinned_relation {
+                        ui.add_space(2.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        if rel.currently_rhymes {
+                            let label = format!(
+                                "Remove \"{}\" from \"{}\" rhymes",
+                                menu.raw_word, rel.pinned_raw
+                            );
+                            if menu_row_button(
+                                ui,
+                                &label,
+                                Color32::from_rgb(232, 118, 112),
+                                palette,
+                            ) {
+                                action = ContextMenuAction::RemoveRhymePair;
+                            }
+                        } else {
+                            let label = format!(
+                                "Add \"{}\" as {} rhyme for \"{}\"",
+                                menu.raw_word,
+                                rel.suggested_kind.label(),
+                                rel.pinned_raw
+                            );
+                            if menu_row_button(ui, &label, palette.pin_color, palette) {
+                                action = ContextMenuAction::AddCustomRhyme(rel.suggested_kind);
+                            }
+                        }
                     }
                 });
         });
@@ -756,7 +807,12 @@ pub fn show_word_context_menu(
     action
 }
 
-fn menu_row_button(ui: &mut egui::Ui, label: &str, palette: &Palette) -> bool {
+fn menu_row_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    text_color: Color32,
+    palette: &Palette,
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
     if resp.hovered() {
         ui.painter()
@@ -767,7 +823,7 @@ fn menu_row_button(ui: &mut egui::Ui, label: &str, palette: &Palette) -> bool {
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
-        palette.text_primary,
+        text_color,
     );
     resp.clicked()
 }

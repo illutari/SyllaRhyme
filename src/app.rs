@@ -1,0 +1,862 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, CentralPanel, CornerRadius, Frame, Key, Modifiers, Rect, Stroke, ViewportCommand, Window,
+    text::{CCursor, CCursorRange},
+};
+
+use crate::config::AppConfig;
+use crate::phonetics::tokenizer::normalize_word;
+use crate::phonetics::{DocumentAnalysis, PhoneticEngine};
+use crate::theme::{Palette, apply_theme};
+use crate::ui::editor::{EditorAction, show_editor};
+use crate::ui::popup::{
+    ContextMenuAction, InsertMode, PopupOutcome, RhymePopupState, WordContextMenu, fallback_anchor,
+    handle_popup_keyboard, show_rhyme_popup, show_word_context_menu,
+};
+use crate::ui::status_bar::{StatusBarAction, show_status_bar};
+
+const EXAMPLE_POEM: &str = "\
+Blood dripping on my face
+I got one man down
+Now slipping on my pace
+I see the light inbound";
+
+#[derive(Debug, Clone)]
+struct PinnedTarget {
+    raw_word: String,
+    normalized: String,
+    char_hint: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    NewFile,
+    OpenFile,
+    LoadExample,
+    CloseApp,
+}
+
+pub struct SyllaRhymeApp {
+    text: String,
+    file_path: Option<PathBuf>,
+    uses_crlf: bool,
+    is_dirty: bool,
+    last_window_title: String,
+
+    config: AppConfig,
+    engine: PhoneticEngine,
+    analysis: DocumentAnalysis,
+    analysis_dirty: bool,
+
+    pinned_target: Option<PinnedTarget>,
+    last_caret: Option<CCursorRange>,
+    last_caret_rect: Option<Rect>,
+    pending_caret: Option<CCursorRange>,
+    request_editor_focus: bool,
+
+    rhyme_popup: Option<RhymePopupState>,
+    context_menu: Option<WordContextMenu>,
+
+    pending_confirm: Option<PendingAction>,
+    allow_close: bool,
+    status_toast: Option<(String, Instant)>,
+}
+
+impl SyllaRhymeApp {
+    pub fn new(initial_file: Option<PathBuf>) -> Self {
+        let config = AppConfig::load();
+        let mut engine = PhoneticEngine::new();
+        let mut text = String::new();
+        let mut file_path = None;
+        let mut uses_crlf = false;
+        let mut status_toast = None;
+
+        if let Some(path) = initial_file {
+            match fs::read_to_string(&path) {
+                Ok(raw) => {
+                    uses_crlf = raw.contains("\r\n");
+                    text = raw.replace("\r\n", "\n");
+                    file_path = Some(path);
+                }
+                Err(err) => {
+                    // Allow opening a brand-new target path like `syllarhyme new_song.txt`.
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        file_path = Some(path);
+                    } else {
+                        status_toast = Some((
+                            format!("Could not read file: {err}"),
+                            Instant::now() + Duration::from_secs(4),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let analysis =
+            engine.analyze_document(&text, config.rhyme_scope, config.include_slant_rhymes);
+
+        Self {
+            text,
+            file_path,
+            uses_crlf,
+            is_dirty: false,
+            last_window_title: String::new(),
+            config,
+            engine,
+            analysis,
+            analysis_dirty: false,
+            pinned_target: None,
+            last_caret: None,
+            last_caret_rect: None,
+            pending_caret: None,
+            request_editor_focus: true,
+            rhyme_popup: None,
+            context_menu: None,
+            pending_confirm: None,
+            allow_close: false,
+            status_toast,
+        }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+    }
+
+    fn current_toast(&mut self) -> Option<&str> {
+        if let Some((_, expires)) = &self.status_toast
+            && Instant::now() > *expires {
+                self.status_toast = None;
+            }
+        self.status_toast.as_ref().map(|(s, _)| s.as_str())
+    }
+
+    fn file_display_name(&self) -> String {
+        self.file_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "Untitled".to_string())
+    }
+
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let name = self.file_display_name();
+        let title = if self.is_dirty {
+            format!("{name} • — SyllaRhyme")
+        } else {
+            format!("{name} — SyllaRhyme")
+        };
+        if title != self.last_window_title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.last_window_title = title;
+        }
+    }
+
+    fn ensure_analysis_fresh(&mut self) {
+        if self.analysis_dirty {
+            self.analysis = self.engine.analyze_document(
+                &self.text,
+                self.config.rhyme_scope,
+                self.config.include_slant_rhymes,
+            );
+            self.analysis_dirty = false;
+        }
+    }
+
+    fn resolved_pinned_word_idx(&self) -> Option<usize> {
+        let pinned = self.pinned_target.as_ref()?;
+        self.analysis
+            .words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.token.normalized == pinned.normalized)
+            .min_by_key(|(_, w)| w.token.char_start.abs_diff(pinned.char_hint))
+            .map(|(idx, _)| idx)
+    }
+
+    fn toggle_pin_word_idx(&mut self, word_idx: usize) {
+        let Some(word) = self.analysis.words.get(word_idx) else {
+            return;
+        };
+        let already_same = self.resolved_pinned_word_idx() == Some(word_idx)
+            || self
+                .pinned_target
+                .as_ref()
+                .is_some_and(|p| p.normalized == word.token.normalized);
+        if already_same {
+            self.pinned_target = None;
+            self.set_toast("Cleared pinned rhyme target");
+        } else {
+            let raw = word.token.raw.clone();
+            self.pinned_target = Some(PinnedTarget {
+                raw_word: raw.clone(),
+                normalized: word.token.normalized.clone(),
+                char_hint: word.token.char_start,
+            });
+            self.set_toast(format!("Pinned \"{raw}\" — press Ctrl+Space for rhymes"));
+        }
+    }
+
+    fn current_caret_char(&self) -> usize {
+        self.last_caret
+            .map(|c| c.primary.index)
+            .unwrap_or_else(|| self.text.chars().count())
+    }
+
+    /// Open rhyme popup targeting a specific word (e.g. from right-click or pin)
+    /// while preserving the editor's caret position for insertion.
+    fn open_popup_for_word(
+        &mut self,
+        ctx: &egui::Context,
+        target_word: String,
+        target_word_idx: Option<usize>,
+        source_label: &'static str,
+        insert_mode: InsertMode,
+    ) {
+        let (resolved, suggestions) = self.engine.suggest_rhymes_for_word(
+            &target_word,
+            self.config.include_slant_rhymes,
+            120,
+        );
+        let anchor_pos = fallback_anchor(ctx, self.last_caret_rect);
+        let _ = target_word_idx;
+
+        self.context_menu = None;
+        self.rhyme_popup = Some(RhymePopupState {
+            target_word,
+            target_syllables: resolved.syllables,
+            target_stress: resolved.stress_display,
+            source_label,
+            insert_mode,
+            anchor_pos,
+            all_suggestions: suggestions,
+            filter_text: String::new(),
+            syllable_filter: None,
+            selected_idx: 0,
+            opened_this_frame: true,
+        });
+    }
+
+    /// Trigger `Ctrl+Space` IntelliSense rhyme suggestions.
+    fn trigger_ctrl_space_rhymes(&mut self, ctx: &egui::Context) {
+        self.ensure_analysis_fresh();
+        let caret_char = self.current_caret_char();
+        let caret_word_idx = self.analysis.word_at_char(caret_char);
+
+        // 1. If a rhyme target is pinned, rhyme against the pinned word without moving caret.
+        if let Some(pinned) = self.pinned_target.clone() {
+            let pinned_idx = self.resolved_pinned_word_idx();
+            let insert_mode = match caret_word_idx {
+                Some(widx) if Some(widx) != pinned_idx => {
+                    let tok = &self.analysis.words[widx].token;
+                    InsertMode::ReplaceWord {
+                        char_start: tok.char_start,
+                        char_end: tok.char_end,
+                    }
+                }
+                _ => InsertMode::InsertAtCaret { caret_char },
+            };
+            self.open_popup_for_word(ctx, pinned.raw_word, pinned_idx, "pinned", insert_mode);
+            return;
+        }
+
+        // 2. If caret is inside or touching a word, rhyme against that word (and replace it).
+        if let Some(widx) = caret_word_idx {
+            let tok = self.analysis.words[widx].token.clone();
+            self.open_popup_for_word(
+                ctx,
+                tok.raw,
+                Some(widx),
+                "at cursor",
+                InsertMode::ReplaceWord {
+                    char_start: tok.char_start,
+                    char_end: tok.char_end,
+                },
+            );
+            return;
+        }
+
+        // 3. Caret on whitespace/end-of-line with nothing pinned: smart fallback to previous line's end word.
+        if let Some(prev_idx) = self.analysis.previous_line_end_word(caret_char) {
+            let tok = self.analysis.words[prev_idx].token.clone();
+            self.open_popup_for_word(
+                ctx,
+                tok.raw,
+                Some(prev_idx),
+                "prev line",
+                InsertMode::InsertAtCaret { caret_char },
+            );
+            return;
+        }
+
+        self.set_toast("Right-click or Alt+Click a word to target rhymes");
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        let mut trigger_rhymes = false;
+        let mut do_new = false;
+        let mut do_open = false;
+        let mut do_save = false;
+        let mut do_save_as = false;
+        let mut config_changed = false;
+        let mut clear_pin_on_esc = false;
+
+        ctx.input_mut(|input| {
+            // Ctrl+Space opens IntelliSense rhyme suggestions (strip any stray space text event).
+            if input.consume_key(Modifiers::CTRL, Key::Space) {
+                input
+                    .events
+                    .retain(|ev| !matches!(ev, egui::Event::Text(s) if s == " "));
+                trigger_rhymes = true;
+            }
+
+            // File operations.
+            if input.consume_key(Modifiers::COMMAND, Key::N) {
+                do_new = true;
+            }
+            if input.consume_key(Modifiers::COMMAND, Key::O) {
+                do_open = true;
+            }
+            if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
+                do_save_as = true;
+            } else if input.consume_key(Modifiers::COMMAND, Key::S) {
+                do_save = true;
+            }
+
+            // Font size zoom.
+            if input.consume_key(Modifiers::COMMAND, Key::Equals)
+                || input.consume_key(Modifiers::COMMAND, Key::Plus)
+            {
+                self.config.font_size =
+                    (self.config.font_size + 1.5).min(AppConfig::MAX_FONT_SIZE);
+                config_changed = true;
+            }
+            if input.consume_key(Modifiers::COMMAND, Key::Minus) {
+                self.config.font_size =
+                    (self.config.font_size - 1.5).max(AppConfig::MIN_FONT_SIZE);
+                config_changed = true;
+            }
+            if input.consume_key(Modifiers::COMMAND, Key::Num0) {
+                self.config.font_size = AppConfig::DEFAULT_FONT_SIZE;
+                config_changed = true;
+            }
+
+            // Display toggles.
+            if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::L) {
+                self.config.show_line_syllables = !self.config.show_line_syllables;
+                config_changed = true;
+            }
+            if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::W) {
+                self.config.word_syllable_mode = self.config.word_syllable_mode.cycle();
+                config_changed = true;
+            }
+            if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::R) {
+                self.config.rhyme_scope = self.config.rhyme_scope.cycle();
+                config_changed = true;
+            }
+
+            // Escape clears pinned target when no popup/menu is open.
+            if self.rhyme_popup.is_none()
+                && self.context_menu.is_none()
+                && self.pinned_target.is_some()
+                && input.consume_key(Modifiers::NONE, Key::Escape)
+            {
+                clear_pin_on_esc = true;
+            }
+        });
+
+        if config_changed {
+            self.config.save();
+            self.analysis_dirty = true;
+        }
+        if clear_pin_on_esc {
+            self.pinned_target = None;
+            self.set_toast("Cleared pinned rhyme target");
+        }
+        if trigger_rhymes {
+            self.trigger_ctrl_space_rhymes(ctx);
+        }
+        if do_new {
+            self.request_action(PendingAction::NewFile);
+        }
+        if do_open {
+            self.request_action(PendingAction::OpenFile);
+        }
+        if do_save {
+            self.save_file(false);
+        }
+        if do_save_as {
+            self.save_file(true);
+        }
+    }
+
+    fn request_action(&mut self, action: PendingAction) {
+        if self.is_dirty {
+            self.pending_confirm = Some(action);
+        } else {
+            self.execute_action(action);
+        }
+    }
+
+    fn execute_action(&mut self, action: PendingAction) {
+        match action {
+            PendingAction::NewFile => {
+                self.text.clear();
+                self.file_path = None;
+                self.uses_crlf = false;
+                self.is_dirty = false;
+                self.pinned_target = None;
+                self.rhyme_popup = None;
+                self.context_menu = None;
+                self.analysis_dirty = true;
+                self.pending_caret = Some(CCursorRange::one(CCursor::new(0)));
+                self.request_editor_focus = true;
+                self.set_toast("New note");
+            }
+            PendingAction::OpenFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Text & Markdown", &["txt", "md", "lyrics"])
+                    .add_filter("All Files", &["*"])
+                    .pick_file()
+                {
+                    match fs::read_to_string(&path) {
+                        Ok(raw) => {
+                            self.uses_crlf = raw.contains("\r\n");
+                            self.text = raw.replace("\r\n", "\n");
+                            self.file_path = Some(path);
+                            self.is_dirty = false;
+                            self.pinned_target = None;
+                            self.rhyme_popup = None;
+                            self.context_menu = None;
+                            self.analysis_dirty = true;
+                            self.pending_caret = Some(CCursorRange::one(CCursor::new(0)));
+                            self.request_editor_focus = true;
+                            let name = self.file_display_name();
+                            self.set_toast(format!("Opened {name}"));
+                        }
+                        Err(err) => {
+                            self.set_toast(format!("Open failed: {err}"));
+                        }
+                    }
+                }
+            }
+            PendingAction::LoadExample => {
+                self.text = EXAMPLE_POEM.to_string();
+                self.file_path = None;
+                self.uses_crlf = false;
+                self.is_dirty = false;
+                self.pinned_target = None;
+                self.rhyme_popup = None;
+                self.context_menu = None;
+                self.analysis_dirty = true;
+                let end_char = self.text.chars().count();
+                self.pending_caret = Some(CCursorRange::one(CCursor::new(end_char)));
+                self.request_editor_focus = true;
+                self.set_toast("Loaded example poem");
+            }
+            PendingAction::CloseApp => {
+                self.allow_close = true;
+            }
+        }
+    }
+
+    fn save_file(&mut self, force_dialog: bool) -> bool {
+        let target_path = if force_dialog || self.file_path.is_none() {
+            let mut dialog = rfd::FileDialog::new()
+                .add_filter("Text", &["txt"])
+                .add_filter("Markdown", &["md"])
+                .add_filter("All Files", &["*"]);
+            if let Some(existing) = &self.file_path {
+                if let Some(parent) = existing.parent() {
+                    dialog = dialog.set_directory(parent);
+                }
+                if let Some(name) = existing.file_name().and_then(|n| n.to_str()) {
+                    dialog = dialog.set_file_name(name);
+                }
+            } else {
+                dialog = dialog.set_file_name("untitled.txt");
+            }
+            match dialog.save_file() {
+                Some(p) => p,
+                None => return false,
+            }
+        } else {
+            self.file_path.clone().unwrap()
+        };
+
+        let content_to_write = if self.uses_crlf {
+            self.text.replace('\n', "\r\n")
+        } else {
+            self.text.clone()
+        };
+
+        match fs::write(&target_path, content_to_write) {
+            Ok(()) => {
+                self.file_path = Some(target_path);
+                self.is_dirty = false;
+                let name = self.file_display_name();
+                self.set_toast(format!("Saved {name}"));
+                true
+            }
+            Err(err) => {
+                self.set_toast(format!("Save failed: {err}"));
+                false
+            }
+        }
+    }
+
+    fn show_unsaved_dialog(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(pending) = self.pending_confirm else {
+            return;
+        };
+
+        let mut close_modal = false;
+        Window::new("Unsaved Changes")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(palette.popup_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.hairline))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Save changes to \"{}\" before continuing?",
+                    self.file_display_name()
+                ));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked()
+                        && self.save_file(false) {
+                            close_modal = true;
+                            self.execute_action(pending);
+                        }
+                    if ui.button("Discard").clicked() {
+                        close_modal = true;
+                        self.is_dirty = false;
+                        self.execute_action(pending);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+
+        if close_modal {
+            self.pending_confirm = None;
+        }
+    }
+}
+
+impl eframe::App for SyllaRhymeApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Intercept window close button if there are unsaved changes.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.is_dirty {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.pending_confirm = Some(PendingAction::CloseApp);
+        }
+        if self.allow_close {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
+        let palette = apply_theme(ctx, self.config.theme);
+        self.update_window_title(ctx);
+        self.ensure_analysis_fresh();
+
+        // 1. Handle popup keyboard navigation BEFORE TextEdit runs so keys don't leak into text.
+        if let Some(popup) = self.rhyme_popup.as_mut() {
+            let outcome = handle_popup_keyboard(ctx, popup);
+            match outcome {
+                PopupOutcome::Accepted { word, insert_mode } => {
+                    let new_caret = apply_rhyme_insertion(&mut self.text, &word, insert_mode);
+                    self.is_dirty = true;
+                    self.analysis_dirty = true;
+                    self.pending_caret = Some(CCursorRange::one(CCursor::new(new_caret)));
+                    self.request_editor_focus = true;
+                    self.rhyme_popup = None;
+                }
+                PopupOutcome::Cancelled => {
+                    self.rhyme_popup = None;
+                    self.request_editor_focus = true;
+                }
+                PopupOutcome::None => {}
+            }
+        }
+
+        // 2. Global keyboard shortcuts (Ctrl+Space, file ops, zoom, toggles).
+        if self.pending_confirm.is_none() {
+            self.handle_global_shortcuts(ctx);
+        }
+
+        self.ensure_analysis_fresh();
+
+        // 3. Slim Omawrite-inspired bottom status & toggle bar.
+        let file_label = self.file_display_name();
+        let pinned_label = self.pinned_target.as_ref().map(|p| p.raw_word.clone());
+        let toast_str = self.current_toast().map(ToString::to_string);
+        let bar_action = show_status_bar(
+            ctx,
+            &file_label,
+            self.is_dirty,
+            pinned_label.as_deref(),
+            toast_str.as_deref(),
+            &self.analysis,
+            &mut self.config,
+            &palette,
+        );
+        match bar_action {
+            StatusBarAction::None => {}
+            StatusBarAction::NewFile => self.request_action(PendingAction::NewFile),
+            StatusBarAction::OpenFile => self.request_action(PendingAction::OpenFile),
+            StatusBarAction::SaveFile => {
+                self.save_file(false);
+            }
+            StatusBarAction::SaveFileAs => {
+                self.save_file(true);
+            }
+            StatusBarAction::LoadExample => self.request_action(PendingAction::LoadExample),
+            StatusBarAction::ClearPin => {
+                self.pinned_target = None;
+                self.set_toast("Cleared pinned rhyme target");
+            }
+            StatusBarAction::ConfigChanged => {
+                self.config.save();
+                self.analysis_dirty = true;
+            }
+        }
+
+        // 4. Main distraction-free writing canvas.
+        let pinned_idx = self.resolved_pinned_word_idx();
+        let popup_open = self.rhyme_popup.is_some() || self.context_menu.is_some();
+
+        let editor_res = CentralPanel::default()
+            .frame(Frame::new().fill(palette.canvas_bg))
+            .show(ctx, |ui| {
+                show_editor(
+                    ui,
+                    &mut self.text,
+                    &self.analysis,
+                    &self.config,
+                    &palette,
+                    pinned_idx,
+                    self.last_caret,
+                    &mut self.pending_caret,
+                    &mut self.request_editor_focus,
+                    popup_open,
+                )
+            })
+            .inner;
+
+        let _ = editor_res.editor_id;
+        if editor_res.text_changed {
+            self.is_dirty = true;
+            self.analysis_dirty = true;
+        }
+        if editor_res.caret_range.is_some() {
+            self.last_caret = editor_res.caret_range;
+        }
+        if editor_res.caret_screen_rect.is_some() {
+            self.last_caret_rect = editor_res.caret_screen_rect;
+        }
+
+        for action in editor_res.actions {
+            match action {
+                EditorAction::TogglePinWord(widx) => {
+                    self.toggle_pin_word_idx(widx);
+                }
+                EditorAction::OpenContextMenu {
+                    word_idx,
+                    screen_pos,
+                } => {
+                    if let Some(word) = self.analysis.words.get(word_idx) {
+                        self.rhyme_popup = None;
+                        self.context_menu = Some(WordContextMenu {
+                            word_idx,
+                            raw_word: word.token.raw.clone(),
+                            syllables: word.syllables,
+                            stress_display: word.stress_display.clone(),
+                            screen_pos,
+                            opened_this_frame: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Right-click word context menu (zero caret movement).
+        if let Some(mut menu) = self.context_menu.take() {
+            let is_pinned = self
+                .pinned_target
+                .as_ref()
+                .is_some_and(|p| p.normalized == normalize_word(&menu.raw_word));
+            let menu_action = show_word_context_menu(ctx, &mut menu, is_pinned, &palette);
+            match menu_action {
+                ContextMenuAction::None => {
+                    self.context_menu = Some(menu);
+                }
+                ContextMenuAction::Close => {}
+                ContextMenuAction::TogglePin => {
+                    self.toggle_pin_word_idx(menu.word_idx);
+                    self.request_editor_focus = true;
+                }
+                ContextMenuAction::SuggestRhymesAtCaret => {
+                    let caret_char = self.current_caret_char();
+                    let caret_word = self.analysis.word_at_char(caret_char);
+                    let insert_mode = match caret_word {
+                        Some(cw) if cw != menu.word_idx => {
+                            let tok = &self.analysis.words[cw].token;
+                            InsertMode::ReplaceWord {
+                                char_start: tok.char_start,
+                                char_end: tok.char_end,
+                            }
+                        }
+                        _ => InsertMode::InsertAtCaret { caret_char },
+                    };
+                    self.open_popup_for_word(
+                        ctx,
+                        menu.raw_word,
+                        Some(menu.word_idx),
+                        "right-click",
+                        insert_mode,
+                    );
+                }
+            }
+        }
+
+        // 6. Floating IntelliSense rhyme suggestion popup.
+        if let Some(mut popup) = self.rhyme_popup.take() {
+            let outcome = show_rhyme_popup(ctx, &mut popup, &palette);
+            match outcome {
+                PopupOutcome::None => {
+                    self.rhyme_popup = Some(popup);
+                }
+                PopupOutcome::Accepted { word, insert_mode } => {
+                    let new_caret = apply_rhyme_insertion(&mut self.text, &word, insert_mode);
+                    self.is_dirty = true;
+                    self.analysis_dirty = true;
+                    self.pending_caret = Some(CCursorRange::one(CCursor::new(new_caret)));
+                    self.request_editor_focus = true;
+                }
+                PopupOutcome::Cancelled => {
+                    self.request_editor_focus = true;
+                }
+            }
+        }
+
+        // 7. Unsaved changes modal (if pending).
+        self.show_unsaved_dialog(ctx, &palette);
+    }
+}
+
+fn char_to_byte_idx(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
+}
+
+fn match_casing(template: &str, replacement: &str) -> String {
+    let mut chars = template.chars();
+    let Some(first) = chars.next() else {
+        return replacement.to_string();
+    };
+    let all_upper = first.is_uppercase()
+        && template.chars().filter(|c| c.is_alphabetic()).count() > 1
+        && template
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .all(|c| c.is_uppercase());
+    if all_upper {
+        replacement.to_uppercase()
+    } else if first.is_uppercase() {
+        let mut out = String::with_capacity(replacement.len());
+        let mut r_chars = replacement.chars();
+        if let Some(rf) = r_chars.next() {
+            for uc in rf.to_uppercase() {
+                out.push(uc);
+            }
+            out.push_str(r_chars.as_str());
+        }
+        out
+    } else {
+        replacement.to_string()
+    }
+}
+
+/// Insert or replace a rhyme suggestion in `text`, returning the new caret char index.
+pub fn apply_rhyme_insertion(text: &mut String, word: &str, insert_mode: InsertMode) -> usize {
+    match insert_mode {
+        InsertMode::ReplaceWord {
+            char_start,
+            char_end,
+        } => {
+            let b_start = char_to_byte_idx(text, char_start);
+            let b_end = char_to_byte_idx(text, char_end).max(b_start);
+            let existing = &text[b_start..b_end];
+            let cased = match_casing(existing, word);
+            let inserted_chars = cased.chars().count();
+            text.replace_range(b_start..b_end, &cased);
+            char_start + inserted_chars
+        }
+        InsertMode::InsertAtCaret { caret_char } => {
+            let b_pos = char_to_byte_idx(text, caret_char);
+            let needs_leading_space = text[..b_pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+            let insertion = if needs_leading_space {
+                format!(" {word}")
+            } else {
+                word.to_string()
+            };
+            let inserted_chars = insertion.chars().count();
+            text.insert_str(b_pos, &insertion);
+            caret_char + inserted_chars
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inserts_at_caret_after_trailing_space_without_doubling() {
+        let mut buf = "Blood dripping on my face\nI got one man down\nNow slipping on my pace\nI see the light ".to_string();
+        let caret = buf.chars().count();
+        let new_caret = apply_rhyme_insertion(&mut buf, "crown", InsertMode::InsertAtCaret { caret_char: caret });
+        assert!(buf.ends_with("I see the light crown"));
+        assert_eq!(new_caret, buf.chars().count());
+    }
+
+    #[test]
+    fn replaces_word_preserving_capitalization() {
+        let mut buf = "Face the light".to_string();
+        let new_caret = apply_rhyme_insertion(
+            &mut buf,
+            "pace",
+            InsertMode::ReplaceWord {
+                char_start: 0,
+                char_end: 4,
+            },
+        );
+        assert_eq!(buf, "Pace the light");
+        assert_eq!(new_caret, 4);
+    }
+
+    #[test]
+    fn inserts_leading_space_when_caret_touches_word() {
+        let mut buf = "I see the light".to_string();
+        let caret = buf.chars().count();
+        let new_caret = apply_rhyme_insertion(&mut buf, "crown", InsertMode::InsertAtCaret { caret_char: caret });
+        assert_eq!(buf, "I see the light crown");
+        assert_eq!(new_caret, buf.chars().count());
+    }
+}

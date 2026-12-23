@@ -1,0 +1,613 @@
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Galley, Id, Pos2, Rect,
+    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2,
+    text::{CCursor, CCursorRange, LayoutJob, TextFormat},
+};
+
+use crate::config::{AppConfig, WordSyllableMode};
+use crate::phonetics::rhymes::RhymeStrength;
+use crate::phonetics::tokenizer::bracket_byte_ranges;
+use crate::phonetics::{AnalyzedWord, DocumentAnalysis};
+use crate::theme::Palette;
+
+/// Events emitted by the editor canvas for the app state to handle.
+#[derive(Debug, Clone)]
+pub enum EditorAction {
+    /// Right-clicked a word without moving the caret.
+    OpenContextMenu { word_idx: usize, screen_pos: Pos2 },
+    /// Alt+Clicked a word to pin/unpin it without moving the caret.
+    TogglePinWord(usize),
+}
+
+/// Visual layout geometry for a single word across one or more wrapped rows.
+struct WordSpanRect {
+    word_idx: usize,
+    /// Full bounding rect(s) of the word's text on screen (usually 1 rect; >1 if mid-word wrapped).
+    segments: Vec<WordSegment>,
+}
+
+struct WordSegment {
+    rect: Rect,
+    baseline_y: f32,
+}
+
+/// Output from rendering the editor canvas for one frame.
+pub struct EditorFrameResult {
+    pub editor_id: Id,
+    pub text_changed: bool,
+    pub caret_range: Option<CCursorRange>,
+    pub caret_screen_rect: Option<Rect>,
+    pub actions: Vec<EditorAction>,
+}
+
+/// Render the distraction-free editor canvas, syllable gutter, word syllable badges,
+/// and rhyme underlines.
+#[allow(clippy::too_many_arguments)]
+pub fn show_editor(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    analysis: &DocumentAnalysis,
+    config: &AppConfig,
+    palette: &Palette,
+    pinned_word_idx: Option<usize>,
+    last_caret: Option<CCursorRange>,
+    pending_caret: &mut Option<CCursorRange>,
+    request_focus: &mut bool,
+    popup_open: bool,
+) -> EditorFrameResult {
+    let editor_id = ui.make_persistent_id("syllarhyme_main_editor");
+    let mut actions = Vec::new();
+    let mut text_changed = false;
+    let mut caret_range = last_caret;
+    let mut caret_screen_rect = None;
+
+    let font_size = config.font_size;
+    let font_id = FontId::new(font_size, FontFamily::Proportional);
+    let line_height = match config.word_syllable_mode {
+        WordSyllableMode::Inline => (font_size * 1.98).round(),
+        WordSyllableMode::Hover | WordSyllableMode::Off => (font_size * 1.56).round(),
+    };
+
+    // Centered Omawrite-style writing sheet with generous breathing room.
+    let available_width = ui.available_width();
+    let max_sheet_width = 860.0_f32;
+    let side_margin = ((available_width - max_sheet_width) * 0.5).max(20.0);
+    let gutter_width = if config.show_line_syllables { 46.0 } else { 0.0 };
+    let gutter_gap = if config.show_line_syllables { 14.0 } else { 0.0 };
+
+    // Detect Alt+PrimaryClick or Middle-Click before TextEdit mutates cursor state so we can preserve the caret.
+    let pin_click = !popup_open
+        && ui.ctx().input(|i| {
+            (i.modifiers.alt && i.pointer.primary_clicked())
+                || i.pointer.button_clicked(egui::PointerButton::Middle)
+        });
+    let secondary_clicked = ui.ctx().input(|i| i.pointer.secondary_clicked());
+    let pointer_pos = ui.ctx().input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .show(ui, |ui| {
+            ui.add_space(28.0);
+
+            let content_width = (ui.available_width() - side_margin * 2.0).max(220.0);
+            let editor_width = (content_width - gutter_width - gutter_gap).max(160.0);
+
+            ui.horizontal_top(|ui| {
+                ui.add_space(side_margin);
+
+                // Reserve gutter strip on the left; we paint into it after layout using exact
+                // Galley row Y coordinates so counts align even with soft wrapping.
+                let gutter_rect = if config.show_line_syllables {
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(gutter_width, ui.available_height().max(400.0)),
+                        Sense::hover(),
+                    );
+                    ui.add_space(gutter_gap);
+                    Some(rect)
+                } else {
+                    None
+                };
+
+                // Custom layouter sets our exact font, color, valign::TOP, and line height,
+                // while subtly muting `[...]` lyric section tags like `[Verse 1]` / `[Chorus]`.
+                let text_color = palette.text_primary;
+                let tag_color = palette.text_muted;
+                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let mut job = LayoutJob::default();
+                    job.wrap.max_width = wrap_width;
+                    let normal_fmt = TextFormat {
+                        font_id: font_id.clone(),
+                        color: text_color,
+                        line_height: Some(line_height),
+                        valign: Align::TOP,
+                        ..Default::default()
+                    };
+                    let tag_fmt = TextFormat {
+                        font_id: font_id.clone(),
+                        color: tag_color,
+                        line_height: Some(line_height),
+                        valign: Align::TOP,
+                        ..Default::default()
+                    };
+
+                    let full = buf.as_str();
+                    for (idx, raw_line) in full.split('\n').enumerate() {
+                        if idx > 0 {
+                            job.append("\n", 0.0, normal_fmt.clone());
+                        }
+                        let brackets = bracket_byte_ranges(raw_line);
+                        if brackets.is_empty() {
+                            job.append(raw_line, 0.0, normal_fmt.clone());
+                        } else {
+                            let mut pos = 0usize;
+                            for r in brackets {
+                                if r.start > pos {
+                                    job.append(&raw_line[pos..r.start], 0.0, normal_fmt.clone());
+                                }
+                                job.append(&raw_line[r.start..r.end], 0.0, tag_fmt.clone());
+                                pos = r.end;
+                            }
+                            if pos < raw_line.len() {
+                                job.append(&raw_line[pos..], 0.0, normal_fmt.clone());
+                            }
+                        }
+                    }
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+
+                let min_rows = ((ui.available_height() / line_height).ceil() as usize).max(18);
+                let mut output = TextEdit::multiline(text)
+                    .id(editor_id)
+                    .frame(false)
+                    .margin(egui::Margin::ZERO)
+                    .desired_width(editor_width)
+                    .desired_rows(min_rows)
+                    .hint_text(
+                        egui::RichText::new("Start writing...")
+                            .font(font_id.clone())
+                            .color(palette.text_muted.gamma_multiply(0.55)),
+                    )
+                    .layouter(&mut layouter)
+                    .show(ui);
+
+                if *request_focus {
+                    output.response.request_focus();
+                    *request_focus = false;
+                }
+
+                let mut state_modified = false;
+
+                // Apply any programmatically requested caret placement (e.g. after inserting a rhyme).
+                if let Some(target_range) = pending_caret.take() {
+                    output.state.cursor.set_char_range(Some(target_range));
+                    output.cursor_range = Some(target_range);
+                    state_modified = true;
+                }
+
+                text_changed = output.response.changed();
+
+                // Compute screen-space rects for every analyzed word from the laid-out Galley.
+                let word_rects = compute_word_rects(&output.galley, output.galley_pos, analysis);
+
+                // Hit-test pointer against word rects.
+                let hovered_word_idx = pointer_pos.and_then(|pos| {
+                    if !output.text_clip_rect.expand(8.0).contains(pos) {
+                        return None;
+                    }
+                    hit_test_word(&word_rects, pos)
+                });
+
+                // Handle Alt+Click or Middle-Click word pinning WITHOUT moving the caret!
+                if pin_click
+                    && let Some(widx) = hovered_word_idx
+                {
+                    actions.push(EditorAction::TogglePinWord(widx));
+                    if let Some(saved) = last_caret {
+                        output.state.cursor.set_char_range(Some(saved));
+                        output.cursor_range = Some(saved);
+                        state_modified = true;
+                    }
+                }
+
+                if state_modified {
+                    output.state.store(ui.ctx(), editor_id);
+                }
+
+                // Handle Right-Click on any word WITHOUT moving the caret!
+                if secondary_clicked
+                    && let (Some(widx), Some(pos)) = (hovered_word_idx, pointer_pos) {
+                        actions.push(EditorAction::OpenContextMenu {
+                            word_idx: widx,
+                            screen_pos: pos,
+                        });
+                    }
+
+                caret_range = output.cursor_range.or(last_caret);
+                if let Some(cr) = caret_range {
+                    let local_rect = output.galley.pos_from_cursor(cr.primary);
+                    caret_screen_rect = Some(local_rect.translate(output.galley_pos.to_vec2()));
+                }
+
+                // Paint overlays clipped cleanly to the visible scroll area.
+                let clip_rect = ui.clip_rect();
+                let painter = ui.painter_at(clip_rect);
+
+                // 1. Line syllable gutter (aligned to each logical line's first visual row baseline).
+                if let Some(g_rect) = gutter_rect {
+                    paint_line_gutter(
+                        &painter,
+                        g_rect,
+                        &output.galley,
+                        output.galley_pos,
+                        analysis,
+                        font_size,
+                        palette,
+                    );
+                }
+
+                // 2. Hovered rhyme-family spotlight + pinned badge + rhyme underlines + inline syllables.
+                let hovered_rhyme_group = hovered_word_idx
+                    .and_then(|idx| analysis.words.get(idx))
+                    .and_then(|w| w.rhyme_group);
+
+                paint_word_overlays(
+                    &painter,
+                    &word_rects,
+                    analysis,
+                    config,
+                    palette,
+                    hovered_rhyme_group,
+                    pinned_word_idx,
+                );
+
+                // 3. Subtle hover tooltip when WordSyllableMode::Hover (or hovering a word while
+                // not interacting with popup).
+                if !popup_open
+                    && let Some(widx) = hovered_word_idx
+                        && config.word_syllable_mode == WordSyllableMode::Hover {
+                            show_word_tooltip(ui.ctx(), analysis, widx, palette);
+                        }
+            });
+
+            ui.add_space(64.0);
+        });
+
+    EditorFrameResult {
+        editor_id,
+        text_changed,
+        caret_range,
+        caret_screen_rect,
+        actions,
+    }
+}
+
+/// Extract screen-space bounding boxes and baselines for every word token from `Galley`.
+fn compute_word_rects(
+    galley: &Galley,
+    galley_pos: Pos2,
+    analysis: &DocumentAnalysis,
+) -> Vec<WordSpanRect> {
+    let mut result = Vec::with_capacity(analysis.words.len());
+    let total_chars = galley.text().chars().count();
+
+    for (idx, aw) in analysis.words.iter().enumerate() {
+        let c_start = aw.token.char_start.min(total_chars);
+        let c_end = aw.token.char_end.min(total_chars);
+        if c_start >= c_end {
+            result.push(WordSpanRect {
+                word_idx: idx,
+                segments: Vec::new(),
+            });
+            continue;
+        }
+
+        let start_lc = galley.layout_from_cursor(CCursor::new(c_start));
+        let end_lc = galley.layout_from_cursor(CCursor::new(c_end));
+
+        let mut segments = Vec::new();
+        for row_idx in start_lc.row..=end_lc.row {
+            let Some(placed_row) = galley.rows.get(row_idx) else {
+                continue;
+            };
+            let row_glyph_len = placed_row.glyphs.len();
+            if row_glyph_len == 0 {
+                continue;
+            }
+            let col_start = if row_idx == start_lc.row {
+                start_lc.column.min(row_glyph_len)
+            } else {
+                0
+            };
+            let col_end = if row_idx == end_lc.row {
+                end_lc.column.min(row_glyph_len)
+            } else {
+                row_glyph_len
+            };
+            if col_start >= col_end {
+                continue;
+            }
+
+            let x0 = placed_row.x_offset(col_start);
+            let x1 = placed_row.x_offset(col_end);
+            let first_glyph = &placed_row.glyphs[col_start];
+            let baseline_y = galley_pos.y + placed_row.pos.y + first_glyph.pos.y;
+            let top_y = baseline_y - first_glyph.font_ascent;
+            let bottom_y = top_y + first_glyph.font_height;
+
+            let rect = Rect::from_min_max(
+                Pos2::new(galley_pos.x + placed_row.pos.x + x0, top_y),
+                Pos2::new(galley_pos.x + placed_row.pos.x + x1, bottom_y),
+            );
+            segments.push(WordSegment { rect, baseline_y });
+        }
+
+        result.push(WordSpanRect {
+            word_idx: idx,
+            segments,
+        });
+    }
+
+    result
+}
+
+fn hit_test_word(word_rects: &[WordSpanRect], pos: Pos2) -> Option<usize> {
+    for wr in word_rects {
+        for seg in &wr.segments {
+            // Slight vertical padding below the word so hovering over the underline/syllable badge
+            // also targets the word comfortably.
+            let hit_rect = Rect::from_min_max(
+                Pos2::new(seg.rect.min.x - 2.0, seg.rect.min.y - 2.0),
+                Pos2::new(seg.rect.max.x + 2.0, seg.rect.max.y + 14.0),
+            );
+            if hit_rect.contains(pos) {
+                return Some(wr.word_idx);
+            }
+        }
+    }
+    None
+}
+
+fn paint_line_gutter(
+    painter: &egui::Painter,
+    gutter_rect: Rect,
+    galley: &Galley,
+    galley_pos: Pos2,
+    analysis: &DocumentAnalysis,
+    font_size: f32,
+    palette: &Palette,
+) {
+    let total_chars = galley.text().chars().count();
+    let gutter_font = FontId::new((font_size * 0.68).clamp(11.0, 16.0), FontFamily::Monospace);
+
+    // Subtle vertical divider hairline separating the gutter from the writing canvas.
+    let divider_x = gutter_rect.max.x + 4.0;
+    let divider_top = galley_pos.y;
+    let divider_bottom = (galley_pos.y + galley.size().y).max(gutter_rect.min.y + 120.0);
+    painter.line_segment(
+        [
+            Pos2::new(divider_x, divider_top),
+            Pos2::new(divider_x, divider_bottom),
+        ],
+        Stroke::new(1.0_f32, palette.hairline.gamma_multiply(0.65)),
+    );
+
+    for line in &analysis.lines {
+        if line.span.is_blank || line.syllable_total == 0 {
+            continue;
+        }
+        let c_start = line.span.char_start.min(total_chars);
+        let lc = galley.layout_from_cursor(CCursor::new(c_start));
+        let Some(placed_row) = galley.rows.get(lc.row) else {
+            continue;
+        };
+
+        let baseline_y = if let Some(g) = placed_row.glyphs.first() {
+            galley_pos.y + placed_row.pos.y + g.pos.y
+        } else {
+            galley_pos.y + placed_row.pos.y + font_size * 0.85
+        };
+
+        let anchor = Pos2::new(gutter_rect.max.x - 4.0, baseline_y);
+        painter.text(
+            anchor,
+            Align2::RIGHT_BOTTOM,
+            line.syllable_total.to_string(),
+            gutter_font.clone(),
+            palette.gutter_text,
+        );
+    }
+}
+
+fn paint_word_overlays(
+    painter: &egui::Painter,
+    word_rects: &[WordSpanRect],
+    analysis: &DocumentAnalysis,
+    config: &AppConfig,
+    palette: &Palette,
+    hovered_rhyme_group: Option<usize>,
+    pinned_word_idx: Option<usize>,
+) {
+    let syl_font = FontId::new(
+        (config.font_size * 0.56).clamp(9.5, 14.0),
+        FontFamily::Monospace,
+    );
+
+    for wr in word_rects {
+        let Some(word) = analysis.words.get(wr.word_idx) else {
+            continue;
+        };
+        if wr.segments.is_empty() {
+            continue;
+        }
+
+        let is_pinned = pinned_word_idx == Some(wr.word_idx);
+        let is_spotlighted =
+            hovered_rhyme_group.is_some() && word.rhyme_group == hovered_rhyme_group;
+
+        // Paint per-segment highlights and underlines.
+        for seg in &wr.segments {
+            // 1. Soft spotlight pill behind every partner word in the hovered rhyme group.
+            if is_spotlighted
+                && let Some(group_id) = word.rhyme_group
+                && let Some(group) = analysis.rhyme_groups.get(group_id)
+            {
+                let pill = seg.rect.expand2(Vec2::new(3.0, 1.5));
+                painter.rect_filled(
+                    pill,
+                    CornerRadius::same(4),
+                    palette.rhyme_tint(group.color_index),
+                );
+            }
+
+            // 2. Pinned target highlight border + subtle warm wash.
+            if is_pinned {
+                let pill = seg.rect.expand2(Vec2::new(3.5, 2.0));
+                painter.rect_filled(pill, CornerRadius::same(4), palette.pin_tint());
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(4),
+                    Stroke::new(1.2_f32, palette.pin_color.gamma_multiply(0.85)),
+                    StrokeKind::Outside,
+                );
+            }
+
+            // 3. Rhyme underline (solid for Perfect, dashed for Slant).
+            if let (Some(group_id), Some(strength)) = (word.rhyme_group, word.rhyme_strength)
+                && let Some(group) = analysis.rhyme_groups.get(group_id)
+            {
+                let color = palette.rhyme_color(group.color_index);
+                let underline_y = seg.baseline_y + 3.5;
+                let x0 = seg.rect.min.x;
+                let x1 = seg.rect.max.x;
+                match strength {
+                    RhymeStrength::Perfect => {
+                        painter.line_segment(
+                            [Pos2::new(x0, underline_y), Pos2::new(x1, underline_y)],
+                            Stroke::new(2.0_f32, color),
+                        );
+                    }
+                    RhymeStrength::Slant => {
+                        draw_dashed_line(
+                            painter,
+                            x0,
+                            x1,
+                            underline_y,
+                            4.5,
+                            3.0,
+                            Stroke::new(1.8_f32, color.gamma_multiply(0.88)),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Inline syllable count centered beneath the first segment of the word.
+        if config.word_syllable_mode == WordSyllableMode::Inline {
+            let seg = &wr.segments[0];
+            let center_x = seg.rect.center().x;
+            let badge_y = seg.baseline_y + 7.5;
+            let label_color = if word.estimated {
+                palette.syllable_text.gamma_multiply(0.75)
+            } else {
+                palette.syllable_text
+            };
+            painter.text(
+                Pos2::new(center_x, badge_y),
+                Align2::CENTER_TOP,
+                word.syllables.to_string(),
+                syl_font.clone(),
+                label_color,
+            );
+        }
+    }
+}
+
+fn draw_dashed_line(
+    painter: &egui::Painter,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    dash_len: f32,
+    gap_len: f32,
+    stroke: Stroke,
+) {
+    let mut x = x_start;
+    while x < x_end {
+        let next_x = (x + dash_len).min(x_end);
+        painter.line_segment([Pos2::new(x, y), Pos2::new(next_x, y)], stroke);
+        x += dash_len + gap_len;
+    }
+}
+
+fn show_word_tooltip(
+    ctx: &egui::Context,
+    analysis: &DocumentAnalysis,
+    word_idx: usize,
+    palette: &Palette,
+) {
+    let Some(word) = analysis.words.get(word_idx) else {
+        return;
+    };
+    egui::Tooltip::always_open(
+        ctx.clone(),
+        egui::LayerId::new(egui::Order::Tooltip, Id::new("word_syllable_tooltip")),
+        Id::new("word_syllable_tooltip_content"),
+        egui::PopupAnchor::Pointer,
+    )
+    .show(|ui| {
+        render_word_info_line(ui, word, analysis, palette);
+    });
+}
+
+fn render_word_info_line(
+    ui: &mut egui::Ui,
+    word: &AnalyzedWord,
+    analysis: &DocumentAnalysis,
+    palette: &Palette,
+) {
+    ui.horizontal(|ui| {
+        ui.strong(&word.token.raw);
+        let syl_text = if word.estimated {
+            format!("~{} syl", word.syllables)
+        } else if word.syllables == 1 {
+            "1 syl".to_string()
+        } else {
+            format!("{} syl", word.syllables)
+        };
+        ui.colored_label(palette.accent, syl_text);
+        if let Some(stress) = &word.stress_display {
+            ui.colored_label(palette.text_muted, stress);
+        }
+    });
+
+    if let Some(group_id) = word.rhyme_group
+        && let Some(group) = analysis.rhyme_groups.get(group_id) {
+            let mut partners: Vec<&str> = Vec::new();
+            for &idx in &group.word_indices {
+                let other = &analysis.words[idx];
+                if other.token.normalized != word.token.normalized
+                    && !partners.contains(&other.token.raw.as_str())
+                {
+                    partners.push(&other.token.raw);
+                }
+            }
+            if !partners.is_empty() {
+                let kind = match word.rhyme_strength {
+                    Some(RhymeStrength::Perfect) => "Rhymes with:",
+                    Some(RhymeStrength::Slant) => "Near rhyme:",
+                    None => "Rhymes with:",
+                };
+                ui.colored_label(
+                    palette.rhyme_color(group_id),
+                    format!("{kind} {}", partners.join(", ")),
+                );
+            }
+        }
+}
+
+/// Helper to draw a subtle color indicator dot.
+pub fn color_swatch(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, color);
+}

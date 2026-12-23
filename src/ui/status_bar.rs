@@ -1,8 +1,10 @@
-use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Stroke, TopBottomPanel};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Layout, Stroke, TopBottomPanel, Vec2,
+};
 
 use crate::config::AppConfig;
-use crate::phonetics::rhymes::RhymeScope;
 use crate::phonetics::DocumentAnalysis;
+use crate::phonetics::rhymes::RhymeScope;
 use crate::theme::Palette;
 use crate::ui::editor::color_swatch;
 
@@ -98,8 +100,8 @@ pub fn show_status_bar(
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("×")
-                                                .size(12.0)
+                                            egui::RichText::new("x")
+                                                .size(11.5)
                                                 .color(palette.text_muted),
                                         )
                                         .frame(false),
@@ -123,32 +125,41 @@ pub fn show_status_bar(
                     );
                 }
 
-                // Right side: unobtrusive display toggles and lightweight stats.
+                // Right side: fixed-width stationary controls so cycling labels never shifts
+                // neighboring buttons under the pointer.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Summary count.
+                    // Fixed-width summary count slot so editing text never nudges toggle buttons.
                     let non_blank_lines = analysis
                         .lines
                         .iter()
                         .filter(|l| !l.span.is_blank)
                         .count();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{non_blank_lines} ln · {} syl",
-                            analysis.total_syllables
-                        ))
-                        .size(11.5)
-                        .color(palette.text_muted),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(88.0, 22.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{non_blank_lines} ln · {} syl",
+                                    analysis.total_syllables
+                                ))
+                                .size(11.5)
+                                .color(palette.text_muted),
+                            );
+                        },
                     );
 
                     ui.separator();
 
-                    // Theme cycle button.
-                    if pill_button(
+                    // Theme cycle button (fixed width).
+                    if fixed_pill_button(
                         ui,
                         &format!("Theme: {}", config.theme.label()),
+                        84.0,
                         false,
+                        true,
                         palette,
                     )
                     .on_hover_text("Cycle Theme (Auto / Dark / Light)")
@@ -158,21 +169,30 @@ pub fn show_status_bar(
                         action = StatusBarAction::ConfigChanged;
                     }
 
-                    // Slant rhymes toggle (shown when rhyme highlighting is active).
-                    if config.rhyme_scope != RhymeScope::Off
-                        && pill_button(ui, "Slant", config.include_slant_rhymes, palette)
-                            .on_hover_text("Include strong slant / near rhymes (e.g. down / inbound)")
-                            .clicked()
-                        {
-                            config.include_slant_rhymes = !config.include_slant_rhymes;
-                            action = StatusBarAction::ConfigChanged;
-                        }
+                    // Slant toggle always occupies its fixed slot (dimmed when Rhymes is Off).
+                    let rhymes_on = config.rhyme_scope != RhymeScope::Off;
+                    if fixed_pill_button(
+                        ui,
+                        "Slant",
+                        48.0,
+                        rhymes_on && config.include_slant_rhymes,
+                        rhymes_on,
+                        palette,
+                    )
+                    .on_hover_text("Include strong slant / near rhymes (e.g. down / inbound)")
+                    .clicked()
+                    {
+                        config.include_slant_rhymes = !config.include_slant_rhymes;
+                        action = StatusBarAction::ConfigChanged;
+                    }
 
-                    // Rhyme scope toggle.
-                    if pill_button(
+                    // Rhyme scope toggle (fixed width accommodates "Rhymes: Stanza").
+                    if fixed_pill_button(
                         ui,
                         &format!("Rhymes: {}", config.rhyme_scope.label()),
-                        config.rhyme_scope != RhymeScope::Off,
+                        104.0,
+                        rhymes_on,
+                        true,
                         palette,
                     )
                     .on_hover_text("Cycle rhyme scope: Stanza / Document / Off (Ctrl+Shift+R)")
@@ -182,11 +202,13 @@ pub fn show_status_bar(
                         action = StatusBarAction::ConfigChanged;
                     }
 
-                    // Word syllable mode toggle.
-                    if pill_button(
+                    // Word syllable mode toggle (fixed width accommodates "Words: Inline").
+                    if fixed_pill_button(
                         ui,
                         &format!("Words: {}", config.word_syllable_mode.label()),
+                        94.0,
                         config.word_syllable_mode != crate::config::WordSyllableMode::Off,
+                        true,
                         palette,
                     )
                     .on_hover_text("Cycle word syllables: Inline / Hover / Off (Ctrl+Shift+W)")
@@ -196,10 +218,17 @@ pub fn show_status_bar(
                         action = StatusBarAction::ConfigChanged;
                     }
 
-                    // Line syllable gutter toggle.
-                    if pill_button(ui, "Lines", config.show_line_syllables, palette)
-                        .on_hover_text("Toggle line syllable gutter (Ctrl+Shift+L)")
-                        .clicked()
+                    // Line syllable gutter toggle (fixed width).
+                    if fixed_pill_button(
+                        ui,
+                        "Lines",
+                        48.0,
+                        config.show_line_syllables,
+                        true,
+                        palette,
+                    )
+                    .on_hover_text("Toggle line syllable gutter (Ctrl+Shift+L)")
+                    .clicked()
                     {
                         config.show_line_syllables = !config.show_line_syllables;
                         action = StatusBarAction::ConfigChanged;
@@ -211,25 +240,30 @@ pub fn show_status_bar(
     action
 }
 
-fn pill_button(
+fn fixed_pill_button(
     ui: &mut egui::Ui,
     label: &str,
+    width: f32,
     active: bool,
+    enabled: bool,
     palette: &Palette,
 ) -> egui::Response {
-    let text_color = if active {
+    let text_color = if !enabled {
+        palette.text_muted.gamma_multiply(0.45)
+    } else if active {
         palette.text_primary
     } else {
         palette.text_muted
     };
-    let bg = if active {
+    let bg = if enabled && active {
         palette.popup_selected_bg.gamma_multiply(0.75)
     } else {
         Color32::TRANSPARENT
     };
     let btn = egui::Button::new(egui::RichText::new(label).size(11.5).color(text_color))
+        .min_size(Vec2::new(width, 22.0))
         .fill(bg)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(4));
-    ui.add(btn)
+    ui.add_enabled(enabled, btn)
 }

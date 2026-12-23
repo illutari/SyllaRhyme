@@ -1,3 +1,4 @@
+pub mod overrides;
 pub mod rhymes;
 pub mod syllables;
 pub mod tokenizer;
@@ -7,6 +8,7 @@ use std::collections::HashMap;
 
 use phonetik::Phonetik;
 
+use self::overrides::RhymeOverrides;
 use self::rhymes::{
     RhymeGroup, RhymeScope, RhymeStrength, RhymeSuggestion, detect_rhyme_groups, suggest_rhymes,
 };
@@ -104,6 +106,7 @@ impl PhoneticEngine {
     pub fn analyze_document(
         &mut self,
         text: &str,
+        overrides: &RhymeOverrides,
         scope: RhymeScope,
         include_slant: bool,
     ) -> DocumentAnalysis {
@@ -113,8 +116,14 @@ impl PhoneticEngine {
             resolved_words.push(self.resolve(&tok.normalized));
         }
 
-        let (rhyme_groups, assignments) =
-            detect_rhyme_groups(&doc.words, &resolved_words, scope, include_slant);
+        let (rhyme_groups, assignments) = detect_rhyme_groups(
+            &self.inner,
+            &doc.words,
+            &resolved_words,
+            overrides,
+            scope,
+            include_slant,
+        );
 
         let mut analyzed_words = Vec::with_capacity(doc.words.len());
         for ((tok, res), assign) in doc
@@ -165,6 +174,7 @@ impl PhoneticEngine {
     pub fn suggest_rhymes_for_word(
         &mut self,
         word: &str,
+        overrides: &RhymeOverrides,
         include_slant: bool,
         limit: usize,
     ) -> (ResolvedWord, Vec<RhymeSuggestion>) {
@@ -173,6 +183,7 @@ impl PhoneticEngine {
         let suggestions = suggest_rhymes(
             &self.inner,
             &self.common_words,
+            overrides,
             resolved.phonemes.as_deref(),
             &resolved.lookup_key,
             &norm,
@@ -190,13 +201,14 @@ mod tests {
     #[test]
     fn analyzes_human_plan_example_poem() {
         let mut engine = PhoneticEngine::new();
+        let overrides = RhymeOverrides::default();
         let poem = "\
 Blood dripping on my face
 I got one man down
 Now slipping on my pace
 I see the light inbound";
 
-        let analysis = engine.analyze_document(poem, RhymeScope::Stanza, true);
+        let analysis = engine.analyze_document(poem, &overrides, RhymeScope::Stanza, true);
 
         // Verify exact line syllable totals:
         // "Blood(1) dripping(2) on(1) my(1) face(1)" = 6
@@ -252,19 +264,51 @@ I see the light inbound";
     #[test]
     fn stanza_scope_isolates_separate_stanzas() {
         let mut engine = PhoneticEngine::new();
+        let overrides = RhymeOverrides::default();
         let text = "Bright light\n\nDark night";
 
-        let stanza = engine.analyze_document(text, RhymeScope::Stanza, true);
-        let doc = engine.analyze_document(text, RhymeScope::Document, true);
+        let stanza = engine.analyze_document(text, &overrides, RhymeScope::Stanza, true);
+        let doc = engine.analyze_document(text, &overrides, RhymeScope::Document, true);
 
-        assert!(stanza.rhyme_groups.is_empty());
-        assert_eq!(doc.rhyme_groups.len(), 1);
+        // Bright/light share a stanza (line 1 internal rhyme); Dark/night do not rhyme with each other,
+        // and light/night do NOT merge across stanzas in Stanza scope.
+        let light_stanza = stanza
+            .words
+            .iter()
+            .find(|w| w.token.normalized == "light")
+            .unwrap()
+            .rhyme_group;
+        let night_stanza = stanza
+            .words
+            .iter()
+            .find(|w| w.token.normalized == "night")
+            .unwrap()
+            .rhyme_group;
+        assert!(light_stanza.is_some());
+        assert_eq!(night_stanza, None);
+
+        // In Document scope, bright, light, and night all share the same rhyme group!
+        let light_doc = doc
+            .words
+            .iter()
+            .find(|w| w.token.normalized == "light")
+            .unwrap()
+            .rhyme_group;
+        let night_doc = doc
+            .words
+            .iter()
+            .find(|w| w.token.normalized == "night")
+            .unwrap()
+            .rhyme_group;
+        assert!(light_doc.is_some());
+        assert_eq!(light_doc, night_doc);
     }
 
     #[test]
     fn suggests_rhymes_for_down_best_to_worst() {
         let mut engine = PhoneticEngine::new();
-        let (info, suggestions) = engine.suggest_rhymes_for_word("down", true, 30);
+        let overrides = RhymeOverrides::default();
+        let (info, suggestions) = engine.suggest_rhymes_for_word("down", &overrides, true, 30);
         assert_eq!(info.syllables, 1);
         assert!(!suggestions.is_empty());
         assert_eq!(suggestions[0].strength, RhymeStrength::Perfect);
@@ -286,18 +330,19 @@ I see the light inbound";
     #[test]
     fn ignores_bracketed_section_tags_and_inline_notes() {
         let mut engine = PhoneticEngine::new();
+        let overrides = RhymeOverrides::default();
         let lyrics = "\
 [Verse 1]
-Bright light [whisper]
+Soft light [whisper]
 [Chorus]
 Dark night";
 
-        let analysis = engine.analyze_document(lyrics, RhymeScope::Stanza, true);
+        let analysis = engine.analyze_document(lyrics, &overrides, RhymeScope::Stanza, true);
 
         // `[Verse 1]` and `[Chorus]` produce 0 syllables and act as blank stanza dividers.
         assert_eq!(analysis.lines[0].syllable_total, 0);
         assert!(analysis.lines[0].span.is_blank);
-        assert_eq!(analysis.lines[1].syllable_total, 2); // Bright(1) light(1), ignoring [whisper]
+        assert_eq!(analysis.lines[1].syllable_total, 2); // Soft(1) light(1), ignoring [whisper]
         assert_eq!(analysis.lines[2].syllable_total, 0);
         assert!(analysis.lines[2].span.is_blank);
         assert_eq!(analysis.lines[3].syllable_total, 2); // Dark(1) night(1)
@@ -308,20 +353,21 @@ Dark night";
             .iter()
             .map(|w| w.token.normalized.as_str())
             .collect();
-        assert_eq!(words, vec!["bright", "light", "dark", "night"]);
+        assert_eq!(words, vec!["soft", "light", "dark", "night"]);
 
         // `[Chorus]` separates Verse 1 and Chorus into distinct stanzas in Stanza scope.
         assert!(analysis.rhyme_groups.is_empty());
 
         // In Document scope, light & night still rhyme cleanly.
-        let doc_analysis = engine.analyze_document(lyrics, RhymeScope::Document, true);
+        let doc_analysis = engine.analyze_document(lyrics, &overrides, RhymeScope::Document, true);
         assert_eq!(doc_analysis.rhyme_groups.len(), 1);
     }
 
     #[test]
     fn been_rhymes_filter_out_obscure_nonsense_and_rank_real_words() {
         let mut engine = PhoneticEngine::new();
-        let (_, suggestions) = engine.suggest_rhymes_for_word("been", true, 50);
+        let overrides = RhymeOverrides::default();
+        let (_, suggestions) = engine.suggest_rhymes_for_word("been", &overrides, true, 50);
 
         let top_20: Vec<&str> = suggestions.iter().take(20).map(|s| s.word.as_str()).collect();
 
@@ -340,6 +386,76 @@ Dark night";
             "rihn", "sinn", "quinn", "lynn", "finn", "abridge",
         ] {
             assert!(!all_words.contains(&junk), "unexpected junk rhyme: {junk}");
+        }
+    }
+
+    #[test]
+    fn line_slant_rhymes_exclude_distant_vowels_like_japan() {
+        let mut engine = PhoneticEngine::new();
+        let overrides = RhymeOverrides::default();
+        let (_, suggestions) = engine.suggest_rhymes_for_word("line", &overrides, true, 80);
+
+        let words: Vec<&str> = suggestions.iter().map(|s| s.word.as_str()).collect();
+        assert!(!words.contains(&"japan"), "japan should not slant-rhyme with line");
+        assert!(!words.contains(&"one"), "one should not slant-rhyme with line");
+        assert!(words.contains(&"mine"));
+        assert!(words.contains(&"shine"));
+        assert!(words.contains(&"crime"));
+    }
+
+    #[test]
+    fn user_overrides_boost_demote_and_remove_rhymes() {
+        let mut engine = PhoneticEngine::new();
+        let mut overrides = RhymeOverrides::default();
+
+        // Promote a near rhyme ("crime") to the very top of "line" rhymes, and remove "fine".
+        overrides.adjust_rank("line", "crime", 2);
+        overrides.block_for_target("line", "fine");
+
+        let (_, suggestions) = engine.suggest_rhymes_for_word("line", &overrides, true, 50);
+        assert_eq!(suggestions[0].word, "crime");
+        assert_eq!(suggestions[0].user_boost, 2);
+        assert!(!suggestions.iter().any(|s| s.word == "fine"));
+
+        // Blocking "fine" for "line" does NOT block "fine" for "mine".
+        let (_, mine_sugs) = engine.suggest_rhymes_for_word("mine", &overrides, true, 50);
+        assert!(mine_sugs.iter().any(|s| s.word == "fine"));
+
+        // Global block removes a word from every target.
+        overrides.block_globally("fine");
+        let (_, mine_after) = engine.suggest_rhymes_for_word("mine", &overrides, true, 50);
+        assert!(!mine_after.iter().any(|s| s.word == "fine"));
+    }
+
+    #[test]
+    fn every_suggested_rhyme_registers_as_rhyming_when_inserted() {
+        let mut engine = PhoneticEngine::new();
+        let overrides = RhymeOverrides::default();
+
+        for target in ["face", "down", "been", "line", "dripping"] {
+            let (_, suggestions) = engine.suggest_rhymes_for_word(target, &overrides, true, 40);
+            assert!(!suggestions.is_empty());
+            for sug in &suggestions {
+                let text = format!("Start {target}\nNext {}", sug.word);
+                let analysis = engine.analyze_document(&text, &overrides, RhymeScope::Stanza, true);
+                let g_target = analysis
+                    .words
+                    .iter()
+                    .find(|w| w.token.normalized == target)
+                    .and_then(|w| w.rhyme_group);
+                let g_sug = analysis
+                    .words
+                    .iter()
+                    .find(|w| w.token.normalized == sug.word)
+                    .and_then(|w| w.rhyme_group);
+                assert!(
+                    g_target.is_some() && g_target == g_sug,
+                    "suggested rhyme '{}' ({}) for '{}' did not highlight as rhyming in document!",
+                    sug.word,
+                    sug.kind_label,
+                    target
+                );
+            }
         }
     }
 }

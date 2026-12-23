@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use phonetik::Phonetik;
+use phonetik::{Phonetik, RhymeType};
 
+use super::overrides::RhymeOverrides;
 use super::syllables::ResolvedWord;
 use super::tokenizer::WordToken;
 use super::wordlist::CommonWordList;
@@ -53,6 +54,8 @@ pub struct RhymeSuggestion {
     pub syllables: usize,
     pub strength: RhymeStrength,
     pub kind_label: &'static str,
+    /// User rank adjustment (`> 0` promoted higher, `< 0` demoted lower, `0` default).
+    pub user_boost: i32,
 }
 
 /// Extracted ARPAbet rhyme tail (from a stressed vowel to the end of the word).
@@ -304,13 +307,20 @@ fn is_strong_slant_rhyme(a: &PhoneticSignature, b: &PhoneticSignature) -> bool {
     false
 }
 
-/// Detect cross-line internal and end-rhyme groups across the document.
+/// Detect internal and end-rhyme groups across the document (both across lines and
+/// within the same line for distinct eligible words).
+///
+/// Aligns with `suggest_rhymes` so any `perfect`, `near`, or `slant` suggestion inserted
+/// into the same scope is recognized and underlined consistently, including CMUdict
+/// pronunciation variants (e.g. `been`/`when`) and user [`RhymeOverrides`].
 ///
 /// Returns `(groups, per_word_assignment)` where each word assignment is
 /// `Option<(group_id, RhymeStrength)>`.
 pub fn detect_rhyme_groups(
+    engine: &Phonetik,
     words: &[WordToken],
     resolved: &[ResolvedWord],
+    overrides: &RhymeOverrides,
     scope: RhymeScope,
     include_slant: bool,
 ) -> (Vec<RhymeGroup>, Vec<Option<(usize, RhymeStrength)>>) {
@@ -330,6 +340,42 @@ pub fn detect_rhyme_groups(
             resolved[i].phonemes.as_deref().map(extract_signature)
         })
         .collect();
+
+    let pair_blocked = |wi: usize, wj: usize| -> bool {
+        let a = &words[wi].normalized;
+        let b = &words[wj].normalized;
+        overrides.is_blocked(a, b) || overrides.is_blocked(b, a)
+    };
+
+    let pair_boosted = |wi: usize, wj: usize| -> bool {
+        let a = &words[wi].normalized;
+        let b = &words[wj].normalized;
+        overrides.boost_of(a, b) > 0 || overrides.boost_of(b, a) > 0
+    };
+
+    let is_variant_perfect = |wi: usize, wj: usize| -> bool {
+        let a = &resolved[wi].lookup_key;
+        let b = &resolved[wj].lookup_key;
+        if a == b {
+            return false;
+        }
+        engine
+            .compare(a, b)
+            .is_some_and(|cmp| cmp.rhyme_type == RhymeType::Perfect)
+    };
+
+    let is_any_slant = |wi: usize, wj: usize| -> bool {
+        if pair_blocked(wi, wj) {
+            return false;
+        }
+        if pair_boosted(wi, wj) {
+            return true;
+        }
+        let (Some(sa), Some(sb)) = (&sigs[wi], &sigs[wj]) else {
+            return false;
+        };
+        is_strong_slant_rhyme(sa, sb) || is_good_slant_suggestion(sa, sb)
+    };
 
     // Partition word indices by scope bucket (stanza_idx or single bucket 0).
     let mut buckets: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -358,33 +404,66 @@ pub fn detect_rhyme_groups(
         let mut perfect_clusters: Vec<Vec<(usize, RhymeStrength)>> = Vec::new();
         let mut assigned_in_bucket: HashSet<usize> = HashSet::new();
 
-        // Group first by primary tail key.
+        // Group first by final-stressed tail key.
         let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
         let mut key_order: Vec<String> = Vec::new();
         for &widx in &bucket_words {
             if let Some(sig) = &sigs[widx]
-                && let Some(tail) = &sig.final_stressed {
-                    let key = tail.key();
-                    if !by_key.contains_key(&key) {
-                        key_order.push(key.clone());
-                    }
-                    by_key.entry(key).or_default().push(widx);
+                && let Some(tail) = &sig.final_stressed
+            {
+                let key = tail.key();
+                if !by_key.contains_key(&key) {
+                    key_order.push(key.clone());
                 }
+                by_key.entry(key).or_default().push(widx);
+            }
         }
 
         for key in key_order {
             let indices = &by_key[&key];
-            if has_cross_line_distinct_words(indices, words) {
+            if has_distinct_words(indices, words) {
                 let mut cluster = Vec::with_capacity(indices.len());
                 for &widx in indices {
+                    if cluster.first().is_some_and(|&(seed, _)| pair_blocked(seed, widx)) {
+                        continue;
+                    }
                     assigned_in_bucket.insert(widx);
                     cluster.push((widx, RhymeStrength::Perfect));
                 }
-                perfect_clusters.push(cluster);
+                if cluster.len() >= 2 {
+                    perfect_clusters.push(cluster);
+                } else {
+                    for (widx, _) in cluster {
+                        assigned_in_bucket.remove(&widx);
+                    }
+                }
             }
         }
 
-        // Also check perfect matches where primary != final_stressed across remaining words.
+        // Check perfect matches where primary != final_stressed OR CMUdict has a variant
+        // pronunciation match (e.g. `been`/`when`, `wind`/`mind`), including attaching to
+        // existing perfect clusters!
+        for &widx in &bucket_words {
+            if assigned_in_bucket.contains(&widx) {
+                continue;
+            }
+            let Some(sig_w) = &sigs[widx] else { continue };
+            for cluster in &mut perfect_clusters {
+                let seed = cluster[0].0;
+                if pair_blocked(seed, widx) {
+                    continue;
+                }
+                if let Some(sig_seed) = &sigs[seed]
+                    && words[widx].normalized != words[seed].normalized
+                    && (is_perfect_rhyme(sig_seed, sig_w) || is_variant_perfect(seed, widx))
+                {
+                    assigned_in_bucket.insert(widx);
+                    cluster.push((widx, RhymeStrength::Perfect));
+                    break;
+                }
+            }
+        }
+
         for i in 0..bucket_words.len() {
             let wi = bucket_words[i];
             if assigned_in_bucket.contains(&wi) {
@@ -393,15 +472,18 @@ pub fn detect_rhyme_groups(
             let Some(sig_i) = &sigs[wi] else { continue };
             let mut matched = vec![wi];
             for &wj in &bucket_words[i + 1..] {
-                if assigned_in_bucket.contains(&wj) {
+                if assigned_in_bucket.contains(&wj) || pair_blocked(wi, wj) {
                     continue;
                 }
                 let Some(sig_j) = &sigs[wj] else { continue };
-                if is_perfect_rhyme(sig_i, sig_j) {
+                if words[wi].normalized == words[wj].normalized
+                    || is_perfect_rhyme(sig_i, sig_j)
+                    || is_variant_perfect(wi, wj)
+                {
                     matched.push(wj);
                 }
             }
-            if has_cross_line_distinct_words(&matched, words) {
+            if has_distinct_words(&matched, words) {
                 for &w in &matched {
                     assigned_in_bucket.insert(w);
                 }
@@ -414,25 +496,23 @@ pub fn detect_rhyme_groups(
             }
         }
 
-        // Phase 2: Strong slant / near rhymes.
+        // Phase 2: Strong near & close-vowel slant rhymes (plus user-boosted pairs).
         if include_slant {
-            // 2a: Attach unassigned words to an existing perfect cluster if they strongly slant-rhyme
+            // 2a: Attach unassigned words to an existing perfect cluster if they slant-rhyme
             // with that cluster's canonical seed word.
             for &widx in &bucket_words {
                 if assigned_in_bucket.contains(&widx) {
                     continue;
                 }
-                let Some(sig_w) = &sigs[widx] else { continue };
                 for cluster in &mut perfect_clusters {
                     let seed = cluster[0].0;
-                    if let Some(sig_seed) = &sigs[seed]
-                        && words[widx].normalized != words[seed].normalized
-                            && is_strong_slant_rhyme(sig_seed, sig_w)
-                        {
-                            assigned_in_bucket.insert(widx);
-                            cluster.push((widx, RhymeStrength::Slant));
-                            break;
-                        }
+                    if words[widx].normalized != words[seed].normalized
+                        && is_any_slant(seed, widx)
+                    {
+                        assigned_in_bucket.insert(widx);
+                        cluster.push((widx, RhymeStrength::Slant));
+                        break;
+                    }
                 }
             }
 
@@ -442,21 +522,16 @@ pub fn detect_rhyme_groups(
                 if assigned_in_bucket.contains(&wi) {
                     continue;
                 }
-                let Some(sig_i) = &sigs[wi] else { continue };
                 let mut matched = vec![wi];
                 for &wj in &bucket_words[i + 1..] {
-                    if assigned_in_bucket.contains(&wj) {
+                    if assigned_in_bucket.contains(&wj) || pair_blocked(wi, wj) {
                         continue;
                     }
-                    let Some(sig_j) = &sigs[wj] else { continue };
-                    // Same normalized word as seed can join if another distinct word also joins.
-                    if words[wi].normalized == words[wj].normalized
-                        || is_strong_slant_rhyme(sig_i, sig_j)
-                    {
+                    if words[wi].normalized == words[wj].normalized || is_any_slant(wi, wj) {
                         matched.push(wj);
                     }
                 }
-                if has_cross_line_distinct_words(&matched, words) {
+                if has_distinct_words(&matched, words) {
                     for &w in &matched {
                         assigned_in_bucket.insert(w);
                     }
@@ -493,35 +568,94 @@ pub fn detect_rhyme_groups(
     (groups, assignments)
 }
 
-fn has_cross_line_distinct_words(indices: &[usize], words: &[WordToken]) -> bool {
+fn has_distinct_words(indices: &[usize], words: &[WordToken]) -> bool {
     if indices.len() < 2 {
         return false;
     }
-    let first_line = words[indices[0]].line_idx;
     let first_word = &words[indices[0]].normalized;
-    let multi_line = indices.iter().any(|&i| words[i].line_idx != first_line);
-    let distinct_words = indices
-        .iter()
-        .any(|&i| &words[i].normalized != first_word);
-    multi_line && distinct_words
+    indices.iter().any(|&i| &words[i].normalized != first_word)
+}
+
+/// Returns true if two ARPAbet vowel nuclei are close enough in English prosody
+/// to form a convincing slant rhyme when sharing the exact same coda consonants
+/// (e.g. `IH`/`IY` -> `been`/`seen`, `IH`/`EH` -> `been`/`then`, `AY`/`EY` -> `line`/`rain`).
+/// Rejects distant vowel pairs like `AY`/`AE` (`line`/`japan`) or `AY`/`AH` (`line`/`one`).
+fn vowels_are_close(v1: &str, v2: &str) -> bool {
+    if v1 == v2 {
+        return true;
+    }
+    let (a, b) = if v1 < v2 { (v1, v2) } else { (v2, v1) };
+    matches!(
+        (a, b),
+        ("AA", "AE")
+            | ("AA", "AH")
+            | ("AA", "AO")
+            | ("AA", "AW")
+            | ("AE", "EH")
+            | ("AH", "ER")
+            | ("AH", "UH")
+            | ("AO", "ER")
+            | ("AO", "OW")
+            | ("AW", "OW")
+            | ("AY", "EY")
+            | ("AY", "OY")
+            | ("EH", "EY")
+            | ("EH", "IH")
+            | ("EY", "IY")
+            | ("IH", "IY")
+            | ("OW", "OY")
+            | ("OW", "UW")
+            | ("UH", "UW")
+    )
+}
+
+/// Gate slant rhyme suggestions (same coda consonants, different vowel) so only
+/// genuinely plausible slant rhymes pass:
+/// - Either the stressed vowels are phonetically close (`been`/`seen`, `line`/`rain`), OR
+/// - Both share a substantial multi-consonant coda cluster (2+ consonants, e.g. `heart`/`hurt`, `fast`/`first`).
+fn is_good_slant_suggestion(target: &PhoneticSignature, candidate: &PhoneticSignature) -> bool {
+    let pairs = [
+        (&target.primary, &candidate.primary),
+        (&target.final_stressed, &candidate.final_stressed),
+    ];
+    for (ta, tb) in pairs {
+        let (Some(ta), Some(tb)) = (ta, tb) else {
+            continue;
+        };
+        if ta.is_feminine != tb.is_feminine {
+            continue;
+        }
+        if ta.coda != tb.coda || ta.coda.is_empty() {
+            continue;
+        }
+        if vowels_are_close(&ta.vowel, &tb.vowel) {
+            return true;
+        }
+        if ta.coda.len() >= 2 && !ta.is_feminine {
+            return true;
+        }
+    }
+    false
 }
 
 /// Produce ranked rhyme suggestions (best -> worst) for a target word.
 ///
 /// Uses [`CommonWordList`] (frequency-ranked real English words) to filter out obscure
 /// CMUdict surnames, acronyms, and nonsense entries while sorting natural English words
-/// first. Also applies strict phonetic filtering to near rhymes so unrelated consonant
-/// swaps (e.g. `been` -> `abridge`) are excluded.
+/// first. Applies strict phonetic filtering to both near and slant rhymes, and respects
+/// persistent user [`RhymeOverrides`] (boosts, demotions, per-word removals, global blocks).
+#[allow(clippy::too_many_arguments)]
 pub fn suggest_rhymes(
     engine: &Phonetik,
     common_words: &CommonWordList,
+    overrides: &RhymeOverrides,
     target_phonemes: Option<&[String]>,
     lookup_key: &str,
     original_normalized: &str,
     include_slant: bool,
     limit: usize,
 ) -> Vec<RhymeSuggestion> {
-    let mut results: Vec<RhymeSuggestion> = Vec::new();
+    let mut results: Vec<(RhymeSuggestion, u8, u32)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert(original_normalized.to_string());
     seen.insert(lookup_key.to_string());
@@ -538,50 +672,86 @@ pub fn suggest_rhymes(
                 .any(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y'))
     };
 
-    // Collect, filter against the real-English frequency list, and sort by frequency rank ascending.
-    let rank_candidates = |raw: Vec<phonetik::RhymeMatch>,
-                           max_rank: u32,
-                           require_strong_near: bool,
-                           allow_rare_fallback: bool,
-                           max_out: usize,
-                           seen: &mut HashSet<String>|
-     -> Vec<(String, usize)> {
+    #[derive(Clone, Copy)]
+    enum PhoneticFilter {
+        None,
+        StrongNear,
+        GoodSlant,
+    }
+
+    // Collect, filter against real-English frequency list + user blocks, and sort by frequency rank.
+    let collect_tier = |raw: Vec<phonetik::RhymeMatch>,
+                        max_rank: u32,
+                        filter: PhoneticFilter,
+                        allow_rare_fallback: bool,
+                        max_out: usize,
+                        seen: &mut HashSet<String>|
+     -> Vec<(String, usize, u32)> {
         let mut common: Vec<(String, usize, u32)> = Vec::new();
-        let mut fallback: Vec<(String, usize)> = Vec::new();
+        let mut fallback: Vec<(String, usize, u32)> = Vec::new();
 
         for m in raw {
             let lower = m.word.to_ascii_lowercase();
-            if seen.contains(&lower) || !is_clean_spelling(&lower) {
+            if seen.contains(&lower)
+                || !is_clean_spelling(&lower)
+                || overrides.is_blocked(original_normalized, &lower)
+            {
                 continue;
             }
-            if require_strong_near
+            let boost = overrides.boost_of(original_normalized, &lower);
+
+            // User-boosted words bypass strict phonetic/rank gates so promoted rhymes stay visible!
+            if boost <= 0
                 && let Some(tsig) = &target_sig
             {
-                let csig = extract_signature(&m.phonemes);
-                if !is_strong_slant_rhyme(tsig, &csig) {
-                    continue;
+                match filter {
+                    PhoneticFilter::None => {}
+                    PhoneticFilter::StrongNear => {
+                        let csig = extract_signature(&m.phonemes);
+                        if !is_strong_slant_rhyme(tsig, &csig) {
+                            continue;
+                        }
+                    }
+                    PhoneticFilter::GoodSlant => {
+                        let csig = extract_signature(&m.phonemes);
+                        if !is_good_slant_suggestion(tsig, &csig) {
+                            continue;
+                        }
+                    }
                 }
             }
 
             if let Some(rank) = common_words.rank(&lower) {
-                if rank <= max_rank {
+                if rank <= max_rank || boost > 0 {
                     common.push((lower, m.syllables.max(1), rank));
                 }
-            } else if allow_rare_fallback && !require_strong_near && lower.len() >= 4 {
-                fallback.push((lower, m.syllables.max(1)));
+            } else if boost > 0 {
+                common.push((lower, m.syllables.max(1), u32::MAX - 1));
+            } else if allow_rare_fallback
+                && matches!(filter, PhoneticFilter::None)
+                && lower.len() >= 4
+            {
+                fallback.push((lower, m.syllables.max(1), u32::MAX));
             }
         }
 
-        // Most natural/common English words first (lowest frequency rank).
-        common.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.cmp(&b.0)));
+        // Most natural/common English words first (boosted words always preserved).
+        common.sort_by(|a, b| {
+            let ba = overrides.boost_of(original_normalized, &a.0);
+            let bb = overrides.boost_of(original_normalized, &b.0);
+            bb.cmp(&ba)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
 
         let mut picked = Vec::new();
-        for (word, syl, _) in common {
+        for item in common {
             if picked.len() >= max_out {
                 break;
             }
-            if seen.insert(word.clone()) {
-                picked.push((word, syl));
+            if seen.insert(item.0.clone()) {
+                picked.push(item);
             }
         }
 
@@ -589,12 +759,12 @@ pub fn suggest_rhymes(
         // longer dictionary entries so the user still gets suggestions.
         if allow_rare_fallback && picked.len() < 5 && !fallback.is_empty() {
             fallback.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            for (word, syl) in fallback {
+            for item in fallback {
                 if picked.len() >= 5 || picked.len() >= max_out {
                     break;
                 }
-                if seen.insert(word.clone()) {
-                    picked.push((word, syl));
+                if seen.insert(item.0.clone()) {
+                    picked.push(item);
                 }
             }
         }
@@ -602,54 +772,114 @@ pub fn suggest_rhymes(
         picked
     };
 
-    // 1. Perfect rhymes first — ranked by real English frequency!
+    // 1. Perfect rhymes (tier 0) — ranked by real English frequency!
     let perfect_cap = if include_slant {
         (limit * 2 / 3).max(40)
     } else {
         limit
     };
     let perfect_raw = engine.perfect_rhymes(lookup_key);
-    for (word, syllables) in rank_candidates(perfect_raw, u32::MAX, false, true, perfect_cap, &mut seen) {
-        results.push(RhymeSuggestion {
-            word,
-            syllables,
-            strength: RhymeStrength::Perfect,
-            kind_label: "perfect",
-        });
+    for (word, syllables, rank) in collect_tier(
+        perfect_raw,
+        u32::MAX,
+        PhoneticFilter::None,
+        true,
+        perfect_cap,
+        &mut seen,
+    ) {
+        let user_boost = overrides.boost_of(original_normalized, &word);
+        results.push((
+            RhymeSuggestion {
+                word,
+                syllables,
+                strength: RhymeStrength::Perfect,
+                kind_label: "perfect",
+                user_boost,
+            },
+            0,
+            rank,
+        ));
     }
 
     if include_slant && results.len() < limit {
-        // 2. Near rhymes (same stressed vowel + phonetically close coda, verified by `is_strong_slant_rhyme`).
+        // 2. Near rhymes (tier 1: same stressed vowel + phonetically close coda).
         let near_budget = (limit - results.len()).min(36);
-        let near_raw = engine.near_rhymes(lookup_key, 400);
-        for (word, syllables) in
-            rank_candidates(near_raw, 20_000, true, false, near_budget, &mut seen)
-        {
-            results.push(RhymeSuggestion {
-                word,
-                syllables,
-                strength: RhymeStrength::Slant,
-                kind_label: "near",
-            });
-        }
-
-        // 3. High-frequency slant rhymes (same coda consonants, e.g. `been` -> `seen`, `clean`, `mean`, `green`).
-        if results.len() < limit {
-            let slant_budget = (limit - results.len()).min(24);
-            let slant_raw = engine.slant_rhymes(lookup_key, 300);
-            for (word, syllables) in
-                rank_candidates(slant_raw, 10_000, false, false, slant_budget, &mut seen)
-            {
-                results.push(RhymeSuggestion {
+        let near_raw = engine.near_rhymes(lookup_key, 2500);
+        for (word, syllables, rank) in collect_tier(
+            near_raw,
+            22_000,
+            PhoneticFilter::StrongNear,
+            false,
+            near_budget,
+            &mut seen,
+        ) {
+            let user_boost = overrides.boost_of(original_normalized, &word);
+            results.push((
+                RhymeSuggestion {
                     word,
                     syllables,
                     strength: RhymeStrength::Slant,
-                    kind_label: "slant",
-                });
+                    kind_label: "near",
+                    user_boost,
+                },
+                1,
+                rank,
+            ));
+        }
+
+        // 3. Slant rhymes (tier 2: same coda + close vowel or heavy consonant cluster).
+        if results.len() < limit {
+            let slant_budget = (limit - results.len()).min(24);
+            let slant_raw = engine.slant_rhymes(lookup_key, 2500);
+            for (word, syllables, rank) in collect_tier(
+                slant_raw,
+                12_000,
+                PhoneticFilter::GoodSlant,
+                false,
+                slant_budget,
+                &mut seen,
+            ) {
+                let user_boost = overrides.boost_of(original_normalized, &word);
+                results.push((
+                    RhymeSuggestion {
+                        word,
+                        syllables,
+                        strength: RhymeStrength::Slant,
+                        kind_label: "slant",
+                        user_boost,
+                    },
+                    2,
+                    rank,
+                ));
             }
         }
     }
 
-    results.truncate(limit);
+    // Final unified ordering respecting persistent user ranking:
+    //   1. Boosted (`user_boost > 0`): highest boost first, then rhyme tier, then frequency.
+    //   2. Default (`user_boost == 0`): Perfect -> Near -> Slant, then frequency.
+    //   3. Demoted (`user_boost < 0`): least demoted first, then rhyme tier, then frequency.
+    results.sort_by(|(sa, ta, ra), (sb, tb, rb)| {
+        let bucket = |b: i32| -> u8 {
+            if b > 0 {
+                0
+            } else if b == 0 {
+                1
+            } else {
+                2
+            }
+        };
+        bucket(sa.user_boost)
+            .cmp(&bucket(sb.user_boost))
+            .then_with(|| sb.user_boost.cmp(&sa.user_boost))
+            .then_with(|| ta.cmp(tb))
+            .then_with(|| ra.cmp(rb))
+            .then_with(|| sa.word.cmp(&sb.word))
+    });
+
     results
+        .into_iter()
+        .take(limit)
+        .map(|(s, _, _)| s)
+        .collect()
 }

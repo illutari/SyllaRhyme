@@ -16,7 +16,13 @@ fn main() -> eframe::Result<()> {
     let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
 
     let native_options = eframe::NativeOptions {
+        // On Linux/Wayland (e.g. Hyprland/Omarchy), the compositor already presents tear-free,
+        // whereas EGL vsync (`eglSwapInterval(1)`) can block `eglSwapBuffers()` indefinitely
+        // when a window is moved to an invisible workspace, causing compositor ping timeouts.
+        // Keep vsync enabled on Windows/macOS.
+        vsync: cfg!(not(target_os = "linux")),
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("syllarhyme")
             .with_title("SyllaRhyme")
             .with_inner_size([920.0, 720.0])
             .with_min_inner_size([480.0, 360.0]),

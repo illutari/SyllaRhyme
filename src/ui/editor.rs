@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Galley, Id, Pos2, Rect,
-    ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2,
+    self, Align, Align2, Color32, CornerRadius, Event, FontFamily, FontId, Galley, Id,
+    PointerButton, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2,
     text::{CCursor, CCursorRange, LayoutJob, TextFormat},
 };
 
@@ -15,7 +15,7 @@ use crate::theme::Palette;
 pub enum EditorAction {
     /// Right-clicked a word without moving the caret.
     OpenContextMenu { word_idx: usize, screen_pos: Pos2 },
-    /// Alt+Clicked a word to pin/unpin it without moving the caret.
+    /// Alt+Clicked or Middle-Clicked a word to pin/unpin it without moving the caret.
     TogglePinWord(usize),
 }
 
@@ -34,14 +34,16 @@ struct WordSegment {
 /// Output from rendering the editor canvas for one frame.
 pub struct EditorFrameResult {
     pub editor_id: Id,
+    pub editor_rect: Rect,
     pub text_changed: bool,
     pub caret_range: Option<CCursorRange>,
     pub caret_screen_rect: Option<Rect>,
+    pub caret_moved: bool,
     pub actions: Vec<EditorAction>,
 }
 
 /// Render the distraction-free editor canvas, syllable gutter, word syllable badges,
-/// and rhyme underlines.
+/// rhyme underlines, and crisp glyph-height caret.
 #[allow(clippy::too_many_arguments)]
 pub fn show_editor(
     ui: &mut egui::Ui,
@@ -51,6 +53,8 @@ pub fn show_editor(
     palette: &Palette,
     pinned_word_idx: Option<usize>,
     last_caret: Option<CCursorRange>,
+    last_editor_rect: Option<Rect>,
+    last_caret_activity: f64,
     pending_caret: &mut Option<CCursorRange>,
     request_focus: &mut bool,
     popup_open: bool,
@@ -60,6 +64,7 @@ pub fn show_editor(
     let mut text_changed = false;
     let mut caret_range = last_caret;
     let mut caret_screen_rect = None;
+    let mut editor_rect = last_editor_rect.unwrap_or(Rect::NOTHING);
 
     let font_size = config.font_size;
     let font_id = FontId::new(font_size, FontFamily::Proportional);
@@ -75,14 +80,96 @@ pub fn show_editor(
     let gutter_width = if config.show_line_syllables { 46.0 } else { 0.0 };
     let gutter_gap = if config.show_line_syllables { 14.0 } else { 0.0 };
 
-    // Detect Alt+PrimaryClick or Middle-Click before TextEdit mutates cursor state so we can preserve the caret.
-    let pin_click = !popup_open
-        && ui.ctx().input(|i| {
-            (i.modifiers.alt && i.pointer.primary_clicked())
-                || i.pointer.button_clicked(egui::PointerButton::Middle)
+    // Track active Alt+Click / Right-Click / Middle-Click pointer gestures across press->release
+    // frames (even if Alt is released before the mouse button!) so TextEdit never moves the caret.
+    let gesture_id = Id::new("syllarhyme_special_pointer_gesture");
+    let mut special_gesture_active: bool = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(gesture_id).unwrap_or(false));
+
+    let mut intercepted_right_click: Option<Pos2> = None;
+    let mut intercepted_pin_click: Option<Pos2> = None;
+    let mut pointer_caret_suppressed = false;
+
+    if let Some(prev_rect) = last_editor_rect {
+        let hit_zone = prev_rect.expand(12.0);
+        ui.ctx().input_mut(|input| {
+            let holding_special = input.pointer.secondary_down()
+                || input.pointer.button_down(PointerButton::Middle)
+                || (input.modifiers.alt && input.pointer.primary_down());
+            if holding_special
+                && input
+                    .pointer
+                    .interact_pos()
+                    .or(input.pointer.hover_pos())
+                    .is_some_and(|p| hit_zone.contains(p))
+            {
+                pointer_caret_suppressed = true;
+                special_gesture_active = true;
+            }
+
+            if special_gesture_active {
+                pointer_caret_suppressed = true;
+            }
+
+            input.events.retain(|ev| match ev {
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } if hit_zone.contains(*pos) || special_gesture_active => match button {
+                    PointerButton::Secondary => {
+                        if *pressed && hit_zone.contains(*pos) {
+                            intercepted_right_click = Some(*pos);
+                            special_gesture_active = true;
+                        } else if !*pressed {
+                            special_gesture_active = false;
+                        }
+                        pointer_caret_suppressed = true;
+                        false
+                    }
+                    PointerButton::Middle if !popup_open => {
+                        if *pressed && hit_zone.contains(*pos) {
+                            intercepted_pin_click = Some(*pos);
+                            special_gesture_active = true;
+                        } else if !*pressed {
+                            special_gesture_active = false;
+                        }
+                        pointer_caret_suppressed = true;
+                        false
+                    }
+                    PointerButton::Primary
+                        if (modifiers.alt || special_gesture_active) && !popup_open =>
+                    {
+                        if *pressed && modifiers.alt && hit_zone.contains(*pos) {
+                            intercepted_pin_click = Some(*pos);
+                            special_gesture_active = true;
+                        } else if !*pressed {
+                            special_gesture_active = false;
+                        }
+                        pointer_caret_suppressed = true;
+                        false
+                    }
+                    _ => true,
+                },
+                _ => true,
+            });
+
+            if !input.pointer.any_down() {
+                special_gesture_active = false;
+            }
         });
-    let secondary_clicked = ui.ctx().input(|i| i.pointer.secondary_clicked());
-    let pointer_pos = ui.ctx().input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+    } else {
+        special_gesture_active = false;
+    }
+
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(gesture_id, special_gesture_active));
+
+    let pointer_pos = ui
+        .ctx()
+        .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
 
     ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -157,21 +244,41 @@ pub fn show_editor(
                 };
 
                 let min_rows = ((ui.available_height() / line_height).ceil() as usize).max(18);
-                let mut output = TextEdit::multiline(text)
-                    .id(editor_id)
-                    .frame(false)
-                    .margin(egui::Margin::ZERO)
-                    .desired_width(editor_width)
-                    .desired_rows(min_rows)
-                    .hint_text(
-                        egui::RichText::new("Start writing...")
-                            .font(font_id.clone())
-                            .color(palette.text_muted.gamma_multiply(0.55)),
-                    )
-                    .layouter(&mut layouter)
-                    .show(ui);
 
-                if *request_focus {
+                // Suppress TextEdit's built-in tall line_height cursor AND its internal blink
+                // timer (so it never schedules background repaints while hidden on another
+                // Wayland workspace!). We paint our own glyph-height caret below.
+                // Also disable pointer interactivity on TextEdit during Right/Alt/Middle clicks or
+                // while popups are open so TextEdit never moves the caret or flashes a selection.
+                let editor_interactive = !pointer_caret_suppressed && !popup_open;
+                let mut output = ui
+                    .scope(|ui| {
+                        ui.visuals_mut().text_cursor.stroke = Stroke::NONE;
+                        ui.visuals_mut().text_cursor.blink = false;
+                        TextEdit::multiline(text)
+                            .id(editor_id)
+                            .interactive(editor_interactive)
+                            .frame(false)
+                            .margin(egui::Margin::ZERO)
+                            .desired_width(editor_width)
+                            .desired_rows(min_rows)
+                            .hint_text(
+                                egui::RichText::new("Start writing...")
+                                    .font(font_id.clone())
+                                    .color(palette.text_muted.gamma_multiply(0.55)),
+                            )
+                            .layouter(&mut layouter)
+                            .show(ui)
+                    })
+                    .inner;
+
+                editor_rect = output.response.rect;
+
+                if pointer_caret_suppressed && !popup_open {
+                    // Keep keyboard focus on the editor after an Alt+Click / Middle-Click pin.
+                    *request_focus = true;
+                }
+                if *request_focus && editor_interactive {
                     output.response.request_focus();
                     *request_focus = false;
                 }
@@ -183,6 +290,17 @@ pub fn show_editor(
                     output.state.cursor.set_char_range(Some(target_range));
                     output.cursor_range = Some(target_range);
                     state_modified = true;
+                } else if pointer_caret_suppressed
+                    && let Some(saved) = last_caret
+                {
+                    // Belt-and-suspenders: keep the prior caret locked during Right/Alt/Middle click.
+                    output.state.cursor.set_char_range(Some(saved));
+                    output.cursor_range = Some(saved);
+                    state_modified = true;
+                }
+
+                if state_modified {
+                    output.state.store(ui.ctx(), editor_id);
                 }
 
                 text_changed = output.response.changed();
@@ -198,35 +316,37 @@ pub fn show_editor(
                     hit_test_word(&word_rects, pos)
                 });
 
-                // Handle Alt+Click or Middle-Click word pinning WITHOUT moving the caret!
-                if pin_click
-                    && let Some(widx) = hovered_word_idx
+                // Handle intercepted Alt+Click / Middle-Click WITHOUT moving the caret!
+                if let Some(click_pos) = intercepted_pin_click
+                    && let Some(widx) = hit_test_word(&word_rects, click_pos)
                 {
                     actions.push(EditorAction::TogglePinWord(widx));
-                    if let Some(saved) = last_caret {
-                        output.state.cursor.set_char_range(Some(saved));
-                        output.cursor_range = Some(saved);
-                        state_modified = true;
-                    }
                 }
 
-                if state_modified {
-                    output.state.store(ui.ctx(), editor_id);
+                // Handle intercepted Right-Click on any word WITHOUT moving the caret!
+                if let Some(click_pos) = intercepted_right_click
+                    && let Some(widx) = hit_test_word(&word_rects, click_pos)
+                {
+                    actions.push(EditorAction::OpenContextMenu {
+                        word_idx: widx,
+                        screen_pos: click_pos,
+                    });
                 }
 
-                // Handle Right-Click on any word WITHOUT moving the caret!
-                if secondary_clicked
-                    && let (Some(widx), Some(pos)) = (hovered_word_idx, pointer_pos) {
-                        actions.push(EditorAction::OpenContextMenu {
-                            word_idx: widx,
-                            screen_pos: pos,
-                        });
-                    }
+                caret_range = if pointer_caret_suppressed {
+                    last_caret.or(output.cursor_range)
+                } else {
+                    output.cursor_range.or(last_caret)
+                };
 
-                caret_range = output.cursor_range.or(last_caret);
                 if let Some(cr) = caret_range {
-                    let local_rect = output.galley.pos_from_cursor(cr.primary);
-                    caret_screen_rect = Some(local_rect.translate(output.galley_pos.to_vec2()));
+                    let glyph_caret_rect = compute_glyph_caret_rect(
+                        &output.galley,
+                        output.galley_pos,
+                        cr.primary,
+                        font_size,
+                    );
+                    caret_screen_rect = Some(glyph_caret_rect);
                 }
 
                 // Paint overlays clipped cleanly to the visible scroll area.
@@ -261,24 +381,118 @@ pub fn show_editor(
                     pinned_word_idx,
                 );
 
-                // 3. Subtle hover tooltip when WordSyllableMode::Hover (or hovering a word while
-                // not interacting with popup).
+                // 3. Paint our crisp glyph-height caret (never extends down into syllable numbers).
+                // Only blink / schedule repaints when the OS window itself is focused and visible
+                // so switching Wayland/Hyprland workspaces never triggers background swap waits.
+                let (window_focused, window_minimized) = ui.ctx().input(|i| {
+                    (i.focused, i.viewport().minimized.unwrap_or(false))
+                });
+                if let Some(c_rect) = caret_screen_rect
+                    && window_focused
+                    && !window_minimized
+                    && (output.response.has_focus() || popup_open)
+                {
+                    paint_glyph_caret(
+                        ui.ctx(),
+                        &painter,
+                        c_rect,
+                        palette,
+                        last_caret_activity,
+                        popup_open,
+                    );
+                }
+
+                // 4. Subtle hover tooltip when WordSyllableMode::Hover.
                 if !popup_open
                     && let Some(widx) = hovered_word_idx
-                        && config.word_syllable_mode == WordSyllableMode::Hover {
-                            show_word_tooltip(ui.ctx(), analysis, widx, palette);
-                        }
+                    && config.word_syllable_mode == WordSyllableMode::Hover
+                {
+                    show_word_tooltip(ui.ctx(), analysis, widx, palette);
+                }
             });
 
             ui.add_space(64.0);
         });
 
+    let caret_moved = caret_range != last_caret;
+
     EditorFrameResult {
         editor_id,
+        editor_rect,
         text_changed,
         caret_range,
         caret_screen_rect,
+        caret_moved,
         actions,
+    }
+}
+
+/// Compute a 0-width vertical rect matching the actual text glyph height (NOT the inflated
+/// `line_height` that holds inline syllable badges beneath the text).
+fn compute_glyph_caret_rect(
+    galley: &Galley,
+    galley_pos: Pos2,
+    cursor: CCursor,
+    font_size: f32,
+) -> Rect {
+    let total_chars = galley.text().chars().count();
+    let clamped = CCursor::new(cursor.index.min(total_chars));
+    let lc = galley.layout_from_cursor(clamped);
+
+    if let Some(placed_row) = galley.rows.get(lc.row) {
+        let col = lc.column.min(placed_row.glyphs.len());
+        let x = galley_pos.x + placed_row.pos.x + placed_row.x_offset(col);
+
+        let (top_y, bottom_y) = if let Some(g) = placed_row.glyphs.first() {
+            let baseline_y = galley_pos.y + placed_row.pos.y + g.pos.y;
+            let top = baseline_y - g.font_ascent;
+            let bottom = top + g.font_height;
+            (top, bottom)
+        } else {
+            // Empty row: match natural glyph height anchored at top of row (`Align::TOP`).
+            let top = galley_pos.y + placed_row.pos.y + 1.0;
+            let bottom = top + (font_size * 1.18).round();
+            (top, bottom)
+        };
+
+        return Rect::from_min_max(Pos2::new(x, top_y), Pos2::new(x, bottom_y));
+    }
+
+    let fallback = galley.pos_from_cursor(clamped).translate(galley_pos.to_vec2());
+    Rect::from_min_max(
+        fallback.min,
+        Pos2::new(fallback.min.x, fallback.min.y + (font_size * 1.18).round()),
+    )
+}
+
+fn paint_glyph_caret(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    caret_rect: Rect,
+    palette: &Palette,
+    last_caret_activity: f64,
+    popup_open: bool,
+) {
+    // While popup or context menu is open, keep a steady accented caret at the exact insertion point.
+    if popup_open {
+        let stroke = Stroke::new(1.8_f32, palette.accent.gamma_multiply(0.9));
+        painter.line_segment([caret_rect.center_top(), caret_rect.center_bottom()], stroke);
+        return;
+    }
+
+    let now = ctx.input(|i| i.time);
+    let elapsed = (now - last_caret_activity).max(0.0);
+    let period = 1.06_f64;
+    let on_time = 0.53_f64;
+    let phase = elapsed % period;
+    let visible = phase < on_time;
+
+    if visible {
+        let stroke = Stroke::new(1.8_f32, palette.text_primary);
+        painter.line_segment([caret_rect.center_top(), caret_rect.center_bottom()], stroke);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((on_time - phase).max(0.02)));
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((period - phase).max(0.02)));
     }
 }
 
@@ -354,8 +568,6 @@ fn compute_word_rects(
 fn hit_test_word(word_rects: &[WordSpanRect], pos: Pos2) -> Option<usize> {
     for wr in word_rects {
         for seg in &wr.segments {
-            // Slight vertical padding below the word so hovering over the underline/syllable badge
-            // also targets the word comfortably.
             let hit_rect = Rect::from_min_max(
                 Pos2::new(seg.rect.min.x - 2.0, seg.rect.min.y - 2.0),
                 Pos2::new(seg.rect.max.x + 2.0, seg.rect.max.y + 14.0),
@@ -380,7 +592,6 @@ fn paint_line_gutter(
     let total_chars = galley.text().chars().count();
     let gutter_font = FontId::new((font_size * 0.68).clamp(11.0, 16.0), FontFamily::Monospace);
 
-    // Subtle vertical divider hairline separating the gutter from the writing canvas.
     let divider_x = gutter_rect.max.x + 4.0;
     let divider_top = galley_pos.y;
     let divider_bottom = (galley_pos.y + galley.size().y).max(gutter_rect.min.y + 120.0);
@@ -445,9 +656,7 @@ fn paint_word_overlays(
         let is_spotlighted =
             hovered_rhyme_group.is_some() && word.rhyme_group == hovered_rhyme_group;
 
-        // Paint per-segment highlights and underlines.
         for seg in &wr.segments {
-            // 1. Soft spotlight pill behind every partner word in the hovered rhyme group.
             if is_spotlighted
                 && let Some(group_id) = word.rhyme_group
                 && let Some(group) = analysis.rhyme_groups.get(group_id)
@@ -460,7 +669,6 @@ fn paint_word_overlays(
                 );
             }
 
-            // 2. Pinned target highlight border + subtle warm wash.
             if is_pinned {
                 let pill = seg.rect.expand2(Vec2::new(3.5, 2.0));
                 painter.rect_filled(pill, CornerRadius::same(4), palette.pin_tint());
@@ -472,7 +680,6 @@ fn paint_word_overlays(
                 );
             }
 
-            // 3. Rhyme underline (solid for Perfect, dashed for Slant).
             if let (Some(group_id), Some(strength)) = (word.rhyme_group, word.rhyme_strength)
                 && let Some(group) = analysis.rhyme_groups.get(group_id)
             {
@@ -502,7 +709,6 @@ fn paint_word_overlays(
             }
         }
 
-        // 4. Inline syllable count centered beneath the first segment of the word.
         if config.word_syllable_mode == WordSyllableMode::Inline {
             let seg = &wr.segments[0];
             let center_x = seg.rect.center().x;
@@ -582,28 +788,29 @@ fn render_word_info_line(
     });
 
     if let Some(group_id) = word.rhyme_group
-        && let Some(group) = analysis.rhyme_groups.get(group_id) {
-            let mut partners: Vec<&str> = Vec::new();
-            for &idx in &group.word_indices {
-                let other = &analysis.words[idx];
-                if other.token.normalized != word.token.normalized
-                    && !partners.contains(&other.token.raw.as_str())
-                {
-                    partners.push(&other.token.raw);
-                }
-            }
-            if !partners.is_empty() {
-                let kind = match word.rhyme_strength {
-                    Some(RhymeStrength::Perfect) => "Rhymes with:",
-                    Some(RhymeStrength::Slant) => "Near rhyme:",
-                    None => "Rhymes with:",
-                };
-                ui.colored_label(
-                    palette.rhyme_color(group_id),
-                    format!("{kind} {}", partners.join(", ")),
-                );
+        && let Some(group) = analysis.rhyme_groups.get(group_id)
+    {
+        let mut partners: Vec<&str> = Vec::new();
+        for &idx in &group.word_indices {
+            let other = &analysis.words[idx];
+            if other.token.normalized != word.token.normalized
+                && !partners.contains(&other.token.raw.as_str())
+            {
+                partners.push(&other.token.raw);
             }
         }
+        if !partners.is_empty() {
+            let kind = match word.rhyme_strength {
+                Some(RhymeStrength::Perfect) => "Rhymes with:",
+                Some(RhymeStrength::Slant) => "Near rhyme:",
+                None => "Rhymes with:",
+            };
+            ui.colored_label(
+                palette.rhyme_color(group.color_index),
+                format!("{kind} {}", partners.join(", ")),
+            );
+        }
+    }
 }
 
 /// Helper to draw a subtle color indicator dot.

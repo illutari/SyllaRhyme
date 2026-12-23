@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 
 use crate::config::AppConfig;
+use crate::phonetics::overrides::RhymeOverrides;
 use crate::phonetics::tokenizer::normalize_word;
 use crate::phonetics::{DocumentAnalysis, PhoneticEngine};
 use crate::theme::{Palette, apply_theme};
@@ -47,6 +48,7 @@ pub struct SyllaRhymeApp {
     last_window_title: String,
 
     config: AppConfig,
+    overrides: RhymeOverrides,
     engine: PhoneticEngine,
     analysis: DocumentAnalysis,
     analysis_dirty: bool,
@@ -54,6 +56,8 @@ pub struct SyllaRhymeApp {
     pinned_target: Option<PinnedTarget>,
     last_caret: Option<CCursorRange>,
     last_caret_rect: Option<Rect>,
+    last_editor_rect: Option<Rect>,
+    last_caret_activity: f64,
     pending_caret: Option<CCursorRange>,
     request_editor_focus: bool,
 
@@ -68,6 +72,7 @@ pub struct SyllaRhymeApp {
 impl SyllaRhymeApp {
     pub fn new(initial_file: Option<PathBuf>) -> Self {
         let config = AppConfig::load();
+        let overrides = RhymeOverrides::load();
         let mut engine = PhoneticEngine::new();
         let mut text = String::new();
         let mut file_path = None;
@@ -95,8 +100,12 @@ impl SyllaRhymeApp {
             }
         }
 
-        let analysis =
-            engine.analyze_document(&text, config.rhyme_scope, config.include_slant_rhymes);
+        let analysis = engine.analyze_document(
+            &text,
+            &overrides,
+            config.rhyme_scope,
+            config.include_slant_rhymes,
+        );
 
         Self {
             text,
@@ -105,12 +114,15 @@ impl SyllaRhymeApp {
             is_dirty: false,
             last_window_title: String::new(),
             config,
+            overrides,
             engine,
             analysis,
             analysis_dirty: false,
             pinned_target: None,
             last_caret: None,
             last_caret_rect: None,
+            last_editor_rect: None,
+            last_caret_activity: 0.0,
             pending_caret: None,
             request_editor_focus: true,
             rhyme_popup: None,
@@ -159,6 +171,7 @@ impl SyllaRhymeApp {
         if self.analysis_dirty {
             self.analysis = self.engine.analyze_document(
                 &self.text,
+                &self.overrides,
                 self.config.rhyme_scope,
                 self.config.include_slant_rhymes,
             );
@@ -216,8 +229,10 @@ impl SyllaRhymeApp {
         source_label: &'static str,
         insert_mode: InsertMode,
     ) {
+        let target_normalized = normalize_word(&target_word);
         let (resolved, suggestions) = self.engine.suggest_rhymes_for_word(
             &target_word,
+            &self.overrides,
             self.config.include_slant_rhymes,
             120,
         );
@@ -227,6 +242,7 @@ impl SyllaRhymeApp {
         self.context_menu = None;
         self.rhyme_popup = Some(RhymePopupState {
             target_word,
+            target_normalized,
             target_syllables: resolved.syllables,
             target_stress: resolved.stress_display,
             source_label,
@@ -238,6 +254,99 @@ impl SyllaRhymeApp {
             selected_idx: 0,
             opened_this_frame: true,
         });
+    }
+
+    fn apply_popup_outcome(&mut self, outcome: PopupOutcome, popup: &mut Option<RhymePopupState>) {
+        match outcome {
+            PopupOutcome::None => {}
+            PopupOutcome::Accepted { word, insert_mode } => {
+                let new_caret = apply_rhyme_insertion(&mut self.text, &word, insert_mode);
+                self.is_dirty = true;
+                self.analysis_dirty = true;
+                self.pending_caret = Some(CCursorRange::one(CCursor::new(new_caret)));
+                self.request_editor_focus = true;
+                *popup = None;
+            }
+            PopupOutcome::AdjustRank { word, delta } => {
+                if let Some(p) = popup.as_mut() {
+                    let next = self
+                        .overrides
+                        .adjust_rank(&p.target_normalized, &word, delta);
+                    self.overrides.save();
+                    self.analysis_dirty = true;
+                    let (_, refreshed) = self.engine.suggest_rhymes_for_word(
+                        &p.target_word,
+                        &self.overrides,
+                        self.config.include_slant_rhymes,
+                        120,
+                    );
+                    p.all_suggestions = refreshed;
+                    // Keep selection tracking the word we just ranked so repeated Alt+↑/↓ feels natural!
+                    let filtered = p.filtered_indices();
+                    if let Some(new_pos) = filtered
+                        .iter()
+                        .position(|&idx| p.all_suggestions[idx].word == word)
+                    {
+                        p.selected_idx = new_pos;
+                    }
+                    let dir = if delta > 0 { "higher" } else { "lower" };
+                    self.set_toast(format!(
+                        "Ranked \"{word}\" {dir} for \"{}\" ({next:+})",
+                        p.target_word
+                    ));
+                }
+            }
+            PopupOutcome::RemoveWord { word, global } => {
+                if let Some(p) = popup.as_mut() {
+                    if global {
+                        self.overrides.block_globally(&word);
+                        self.set_toast(format!("Hid \"{word}\" from all rhyme lists"));
+                    } else {
+                        self.overrides
+                            .block_for_target(&p.target_normalized, &word);
+                        self.set_toast(format!(
+                            "Removed \"{word}\" from \"{}\" rhymes",
+                            p.target_word
+                        ));
+                    }
+                    self.overrides.save();
+                    self.analysis_dirty = true;
+                    let (_, refreshed) = self.engine.suggest_rhymes_for_word(
+                        &p.target_word,
+                        &self.overrides,
+                        self.config.include_slant_rhymes,
+                        120,
+                    );
+                    p.all_suggestions = refreshed;
+                    let count = p.filtered_indices().len();
+                    if count == 0 {
+                        p.selected_idx = 0;
+                    } else if p.selected_idx >= count {
+                        p.selected_idx = count - 1;
+                    }
+                }
+            }
+            PopupOutcome::ResetTargetOverrides => {
+                if let Some(p) = popup.as_mut() {
+                    self.overrides.reset_target(&p.target_normalized);
+                    self.overrides.save();
+                    self.analysis_dirty = true;
+                    let (_, refreshed) = self.engine.suggest_rhymes_for_word(
+                        &p.target_word,
+                        &self.overrides,
+                        self.config.include_slant_rhymes,
+                        120,
+                    );
+                    p.all_suggestions = refreshed;
+                    p.selected_idx = 0;
+                    self.set_toast(format!("Reset custom rhymes for \"{}\"", p.target_word));
+                }
+            }
+            PopupOutcome::Cancelled => {
+                *popup = None;
+                self.request_editor_focus = true;
+            }
+        }
     }
 
     /// Trigger `Ctrl+Space` IntelliSense rhyme suggestions.
@@ -571,23 +680,11 @@ impl eframe::App for SyllaRhymeApp {
         self.ensure_analysis_fresh();
 
         // 1. Handle popup keyboard navigation BEFORE TextEdit runs so keys don't leak into text.
-        if let Some(popup) = self.rhyme_popup.as_mut() {
-            let outcome = handle_popup_keyboard(ctx, popup);
-            match outcome {
-                PopupOutcome::Accepted { word, insert_mode } => {
-                    let new_caret = apply_rhyme_insertion(&mut self.text, &word, insert_mode);
-                    self.is_dirty = true;
-                    self.analysis_dirty = true;
-                    self.pending_caret = Some(CCursorRange::one(CCursor::new(new_caret)));
-                    self.request_editor_focus = true;
-                    self.rhyme_popup = None;
-                }
-                PopupOutcome::Cancelled => {
-                    self.rhyme_popup = None;
-                    self.request_editor_focus = true;
-                }
-                PopupOutcome::None => {}
-            }
+        if let Some(mut popup) = self.rhyme_popup.take() {
+            let outcome = handle_popup_keyboard(ctx, &mut popup);
+            let mut slot = Some(popup);
+            self.apply_popup_outcome(outcome, &mut slot);
+            self.rhyme_popup = slot;
         }
 
         // 2. Global keyboard shortcuts (Ctrl+Space, file ops, zoom, toggles).
@@ -647,6 +744,8 @@ impl eframe::App for SyllaRhymeApp {
                     &palette,
                     pinned_idx,
                     self.last_caret,
+                    self.last_editor_rect,
+                    self.last_caret_activity,
                     &mut self.pending_caret,
                     &mut self.request_editor_focus,
                     popup_open,
@@ -655,9 +754,14 @@ impl eframe::App for SyllaRhymeApp {
             .inner;
 
         let _ = editor_res.editor_id;
+        self.last_editor_rect = Some(editor_res.editor_rect);
         if editor_res.text_changed {
             self.is_dirty = true;
             self.analysis_dirty = true;
+            self.last_caret_activity = ctx.input(|i| i.time);
+        }
+        if editor_res.caret_moved {
+            self.last_caret_activity = ctx.input(|i| i.time);
         }
         if editor_res.caret_range.is_some() {
             self.last_caret = editor_res.caret_range;
@@ -732,22 +836,13 @@ impl eframe::App for SyllaRhymeApp {
 
         // 6. Floating IntelliSense rhyme suggestion popup.
         if let Some(mut popup) = self.rhyme_popup.take() {
-            let outcome = show_rhyme_popup(ctx, &mut popup, &palette);
-            match outcome {
-                PopupOutcome::None => {
-                    self.rhyme_popup = Some(popup);
-                }
-                PopupOutcome::Accepted { word, insert_mode } => {
-                    let new_caret = apply_rhyme_insertion(&mut self.text, &word, insert_mode);
-                    self.is_dirty = true;
-                    self.analysis_dirty = true;
-                    self.pending_caret = Some(CCursorRange::one(CCursor::new(new_caret)));
-                    self.request_editor_focus = true;
-                }
-                PopupOutcome::Cancelled => {
-                    self.request_editor_focus = true;
-                }
-            }
+            let override_count = self
+                .overrides
+                .target_override_count(&popup.target_normalized);
+            let outcome = show_rhyme_popup(ctx, &mut popup, override_count, &palette);
+            let mut slot = Some(popup);
+            self.apply_popup_outcome(outcome, &mut slot);
+            self.rhyme_popup = slot;
         }
 
         // 7. Unsaved changes modal (if pending).

@@ -18,6 +18,7 @@ Built with pure Rust (`eframe` / `egui` + `phonetik` + `rfd`) for **Linux** (Way
 - **Caret-Preserving Rhyme Suggestions (100% Offline)**:
   - **Right-click any word** → *Suggest rhymes (at cursor)* to pick a rhyme and insert it at your current caret position without losing your place.
   - **Alt+Click** or **Middle-Click** any word (or right-click → *Pin*) to lock it as your active rhyme target, then press **`Ctrl+Space`** while typing to get ranked suggestions (`perfect` → `near` → `slant`) filtered by text or syllable count.
+  - **Custom Rhyme Ranking & Filtering**: Rank any suggested rhyme higher (`↑` / `Alt+↑`) or lower (`↓` / `Alt+↓`), or remove unwanted matches (`×` / `Del` for the current target word, or `Shift+Click` / `Shift+Del` to hide globally). Overrides persist across sessions in `rhyme_overrides.json`.
   - With nothing pinned, **`Ctrl+Space`** suggests rhymes for the word under the cursor (or falls back to the previous line's end word when on whitespace).
 
 ## Keyboard Shortcuts

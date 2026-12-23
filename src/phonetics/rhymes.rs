@@ -91,6 +91,22 @@ struct PhoneticSignature {
     final_stressed: Option<RhymeTail>,
 }
 
+pub(crate) fn is_vowel_phoneme_pub(p: &str) -> bool {
+    is_vowel_phoneme(p)
+}
+
+pub(crate) fn strip_stress_pub(p: &str) -> String {
+    strip_stress(p)
+}
+
+pub(crate) fn slice_edit_distance_pub(a: &[String], b: &[String]) -> usize {
+    slice_edit_distance(a, b)
+}
+
+pub(crate) fn consonant_class_pub(p: &str) -> u8 {
+    consonant_class(p)
+}
+
 fn is_vowel_phoneme(p: &str) -> bool {
     p.as_bytes()
         .last()
@@ -153,8 +169,14 @@ fn extract_signature(phonemes: &[String]) -> PhoneticSignature {
     }
 }
 
-/// High-frequency unstressed function words ignored for *internal* automatic rhyme highlighting
-/// so common phrases ("on my ... / on my ...") don't clutter real rhymes.
+pub(crate) fn is_stop_word_pub(word: &str) -> bool {
+    is_internal_stop_word(word)
+}
+
+/// High-frequency unstressed function words & pronouns ignored for *internal* automatic
+/// rhyme highlighting so common scaffolding ("he", "you", "on my", "in the") doesn't drown
+/// out real rhymes. End-of-line words are NEVER filtered here so end rhymes like
+/// "replace me / erase me" or "I see you / what you do" still highlight cleanly!
 fn is_internal_stop_word(word: &str) -> bool {
     matches!(
         word,
@@ -175,8 +197,10 @@ fn is_internal_stop_word(word: &str) -> bool {
             | "are"
             | "was"
             | "were"
+            | "be"
             | "it"
             | "its"
+            | "it's"
             | "my"
             | "your"
             | "our"
@@ -185,14 +209,55 @@ fn is_internal_stop_word(word: &str) -> bool {
             | "their"
             | "this"
             | "that"
+            | "that's"
+            | "these"
+            | "those"
             | "with"
             | "from"
             | "as"
             | "i"
+            | "i'm"
             | "if"
             | "than"
             | "into"
             | "onto"
+            | "he"
+            | "he's"
+            | "she"
+            | "she's"
+            | "we"
+            | "we're"
+            | "they"
+            | "they're"
+            | "you"
+            | "you're"
+            | "me"
+            | "him"
+            | "them"
+            | "us"
+            | "do"
+            | "did"
+            | "does"
+            | "can"
+            | "will"
+            | "would"
+            | "should"
+            | "could"
+            | "have"
+            | "has"
+            | "had"
+            | "what"
+            | "who"
+            | "when"
+            | "where"
+            | "how"
+            | "there"
+            | "there's"
+            | "here"
+            | "so"
+            | "no"
+            | "not"
+            | "just"
     )
 }
 
@@ -307,15 +372,101 @@ fn is_strong_slant_rhyme(a: &PhoneticSignature, b: &PhoneticSignature) -> bool {
     false
 }
 
+/// Check if two words form a stress-compatible variant perfect rhyme via `phonetik::compare`
+/// (e.g. `been`/`when` where CMUdict has a variant pronunciation), strictly rejecting
+/// stress-mismatched false positives like stressed `me`/`he`/`it`/`words` against unstressed
+/// endings (`mercy`/`heavy`/`rabbit`/`bastard's`).
+fn is_stress_compatible_variant_perfect(
+    engine: &Phonetik,
+    key_a: &str,
+    sig_a: Option<&PhoneticSignature>,
+    key_b: &str,
+    sig_b: Option<&PhoneticSignature>,
+) -> bool {
+    if key_a == key_b {
+        return false;
+    }
+    // Both words must have the same feminine/masculine stress shape (prevents 1-syllable
+    // stressed words like `he`/`me`/`it` from matching unstressed endings like `heavy`/`rabbit`).
+    let (Some(sa), Some(sb)) = (sig_a, sig_b) else {
+        return false;
+    };
+    let (Some(ta), Some(tb)) = (&sa.final_stressed, &sb.final_stressed) else {
+        return false;
+    };
+    if ta.is_feminine != tb.is_feminine {
+        return false;
+    }
+    // Also require the final coda consonants to match (variant rhymes differ in vowel, e.g. been/when).
+    if ta.coda != tb.coda {
+        return false;
+    }
+    engine
+        .compare(key_a, key_b)
+        .is_some_and(|cmp| cmp.rhyme_type == RhymeType::Perfect)
+}
+
+/// Determine whether two words form a strong feminine assonance / flap rhyme
+/// (e.g. `sweaty` [EH T IY] <-> `already` [EH D IY] <-> `heavy` [EH V IY],
+/// or `nervous` [ER V AH S] <-> `surface` [ER F AH S]).
+fn is_feminine_assonance_rhyme(a: &PhoneticSignature, b: &PhoneticSignature) -> bool {
+    let (Some(ta), Some(tb)) = (&a.primary, &b.primary) else {
+        return false;
+    };
+    if !ta.is_feminine || !tb.is_feminine {
+        return false;
+    }
+    if ta.vowel != tb.vowel {
+        return false;
+    }
+    // Require matching trailing unstressed vowel(s) (e.g. both end in IY, or both AH S)
+    // and at most 1 consonant difference between the vowels (e.g. T/D/V in sweaty/already/heavy).
+    if ta.rest.len() == tb.rest.len() && slice_edit_distance(&ta.rest, &tb.rest) <= 1 {
+        return true;
+    }
+    // Also catch slight trailing nasal/ing extensions (e.g. `forgetting` [EH T IH NG] vs `sweaty` [EH T IY]):
+    let last_vowel_a = ta.rest.iter().find(|p| is_vowel_base(p));
+    let last_vowel_b = tb.rest.iter().find(|p| is_vowel_base(p));
+    if let (Some(va), Some(vb)) = (last_vowel_a, last_vowel_b)
+        && vowels_are_close(va, vb)
+        && !ta.coda.is_empty()
+        && ta.coda == tb.coda
+    {
+        return true;
+    }
+    false
+}
+
+fn is_vowel_base(p: &str) -> bool {
+    matches!(
+        p,
+        "AA" | "AE"
+            | "AH"
+            | "AO"
+            | "AW"
+            | "AY"
+            | "EH"
+            | "ER"
+            | "EY"
+            | "IH"
+            | "IY"
+            | "OW"
+            | "OY"
+            | "UH"
+            | "UW"
+    )
+}
+
 /// Detect internal and end-rhyme groups across the document (both across lines and
-/// within the same line for distinct eligible words).
+/// within the same line for eligible words).
 ///
 /// Aligns with `suggest_rhymes` so any `perfect`, `near`, or `slant` suggestion inserted
-/// into the same scope is recognized and underlined consistently, including CMUdict
-/// pronunciation variants (e.g. `been`/`when`) and user [`RhymeOverrides`].
+/// into the same scope is recognized and underlined consistently, including stress-compatible
+/// CMUdict pronunciation variants (e.g. `been`/`when`) and user [`RhymeOverrides`].
 ///
 /// Returns `(groups, per_word_assignment)` where each word assignment is
 /// `Option<(group_id, RhymeStrength)>`.
+#[allow(clippy::too_many_arguments)]
 pub fn detect_rhyme_groups(
     engine: &Phonetik,
     words: &[WordToken],
@@ -323,6 +474,7 @@ pub fn detect_rhyme_groups(
     overrides: &RhymeOverrides,
     scope: RhymeScope,
     include_slant: bool,
+    allow_same_word: bool,
 ) -> (Vec<RhymeGroup>, Vec<Option<(usize, RhymeStrength)>>) {
     let mut assignments: Vec<Option<(usize, RhymeStrength)>> = vec![None; words.len()];
     if scope == RhymeScope::Off || words.is_empty() {
@@ -363,14 +515,13 @@ pub fn detect_rhyme_groups(
         if custom_pair_kind(wi, wj) == Some(CustomRhymeKind::Perfect) {
             return true;
         }
-        let a = &resolved[wi].lookup_key;
-        let b = &resolved[wj].lookup_key;
-        if a == b {
-            return false;
-        }
-        engine
-            .compare(a, b)
-            .is_some_and(|cmp| cmp.rhyme_type == RhymeType::Perfect)
+        is_stress_compatible_variant_perfect(
+            engine,
+            &resolved[wi].lookup_key,
+            sigs[wi].as_ref(),
+            &resolved[wj].lookup_key,
+            sigs[wj].as_ref(),
+        )
     };
 
     let is_any_slant = |wi: usize, wj: usize| -> bool {
@@ -387,7 +538,9 @@ pub fn detect_rhyme_groups(
         let (Some(sa), Some(sb)) = (&sigs[wi], &sigs[wj]) else {
             return false;
         };
-        is_strong_slant_rhyme(sa, sb) || is_good_slant_suggestion(sa, sb)
+        is_strong_slant_rhyme(sa, sb)
+            || is_feminine_assonance_rhyme(sa, sb)
+            || is_good_slant_suggestion(sa, sb)
     };
 
     // Partition word indices by scope bucket (stanza_idx or single bucket 0).
@@ -418,11 +571,10 @@ pub fn detect_rhyme_groups(
     let mut groups: Vec<RhymeGroup> = Vec::new();
 
     for (_, bucket_words) in buckets {
-        // Phase 1: Group exact perfect rhymes by primary/final-stressed tail key.
+        // Phase 1: Group exact perfect rhymes by final-stressed tail key.
         let mut perfect_clusters: Vec<Vec<(usize, RhymeStrength)>> = Vec::new();
         let mut assigned_in_bucket: HashSet<usize> = HashSet::new();
 
-        // Group first by final-stressed tail key.
         let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
         let mut key_order: Vec<String> = Vec::new();
         for &widx in &bucket_words {
@@ -439,7 +591,7 @@ pub fn detect_rhyme_groups(
 
         for key in key_order {
             let indices = &by_key[&key];
-            if has_distinct_words(indices, words) {
+            if has_rhyme_cluster(indices, words, allow_same_word) {
                 let mut cluster = Vec::with_capacity(indices.len());
                 for &widx in indices {
                     if cluster.first().is_some_and(|&(seed, _)| pair_blocked(seed, widx)) {
@@ -448,7 +600,8 @@ pub fn detect_rhyme_groups(
                     assigned_in_bucket.insert(widx);
                     cluster.push((widx, RhymeStrength::Perfect));
                 }
-                if cluster.len() >= 2 {
+                let cluster_indices: Vec<usize> = cluster.iter().map(|(w, _)| *w).collect();
+                if has_rhyme_cluster(&cluster_indices, words, allow_same_word) {
                     perfect_clusters.push(cluster);
                 } else {
                     for (widx, _) in cluster {
@@ -458,9 +611,8 @@ pub fn detect_rhyme_groups(
             }
         }
 
-        // Check perfect matches where primary != final_stressed, CMUdict has a variant
-        // pronunciation match (e.g. `been`/`when`, `wind`/`mind`), or user added a custom
-        // Perfect rhyme, including attaching to existing perfect clusters!
+        // Check perfect matches where primary != final_stressed, stress-compatible CMUdict variant
+        // (e.g. `been`/`when`), or user-added custom Perfect rhyme.
         for &widx in &bucket_words {
             if assigned_in_bucket.contains(&widx) {
                 continue;
@@ -503,7 +655,7 @@ pub fn detect_rhyme_groups(
                     matched.push(wj);
                 }
             }
-            if has_distinct_words(&matched, words) {
+            if has_rhyme_cluster(&matched, words, allow_same_word) {
                 for &w in &matched {
                     assigned_in_bucket.insert(w);
                 }
@@ -516,7 +668,7 @@ pub fn detect_rhyme_groups(
             }
         }
 
-        // Phase 2: Strong near & close-vowel slant rhymes (plus user-added custom rhymes).
+        // Phase 2: Strong near, feminine assonance, & close-vowel slant rhymes (+ custom rhymes).
         let is_explicit_custom_slant = |wi: usize, wj: usize| -> bool {
             !pair_blocked(wi, wj)
                 && matches!(
@@ -563,7 +715,7 @@ pub fn detect_rhyme_groups(
                     matched.push(wj);
                 }
             }
-            if has_distinct_words(&matched, words) {
+            if has_rhyme_cluster(&matched, words, allow_same_word) {
                 for &w in &matched {
                     assigned_in_bucket.insert(w);
                 }
@@ -573,6 +725,33 @@ pub fn detect_rhyme_groups(
                         .map(|w| (w, RhymeStrength::Slant))
                         .collect(),
                 );
+            }
+        }
+
+        // 2c: Merge feminine assonance / flap clusters (e.g. `sweaty`/`spaghetti` [EH T IY] +
+        // `already`/`ready` [EH D IY] + `heavy` [EH V IY]) into unified rhyme families!
+        if include_slant && perfect_clusters.len() >= 2 {
+            let mut i = 0;
+            while i < perfect_clusters.len() {
+                let seed_i = perfect_clusters[i][0].0;
+                let mut j = i + 1;
+                while j < perfect_clusters.len() {
+                    let seed_j = perfect_clusters[j][0].0;
+                    let can_merge = !pair_blocked(seed_i, seed_j)
+                        && matches!(
+                            (&sigs[seed_i], &sigs[seed_j]),
+                            (Some(sa), Some(sb)) if is_feminine_assonance_rhyme(sa, sb)
+                        );
+                    if can_merge {
+                        let moved = perfect_clusters.remove(j);
+                        for (w, _) in moved {
+                            perfect_clusters[i].push((w, RhymeStrength::Slant));
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                i += 1;
             }
         }
 
@@ -599,9 +778,12 @@ pub fn detect_rhyme_groups(
     (groups, assignments)
 }
 
-fn has_distinct_words(indices: &[usize], words: &[WordToken]) -> bool {
+fn has_rhyme_cluster(indices: &[usize], words: &[WordToken], allow_same_word: bool) -> bool {
     if indices.len() < 2 {
         return false;
+    }
+    if allow_same_word {
+        return true;
     }
     let first_word = &words[indices[0]].normalized;
     indices.iter().any(|&i| &words[i].normalized != first_word)
@@ -694,10 +876,13 @@ pub fn classify_active_rhyme_pair(
     let sig_b = resolved_b.phonemes.as_deref().map(extract_signature);
 
     let perfect_by_sig = matches!((&sig_a, &sig_b), (Some(sa), Some(sb)) if is_perfect_rhyme(sa, sb));
-    let perfect_by_variant = resolved_a.lookup_key != resolved_b.lookup_key
-        && engine
-            .compare(&resolved_a.lookup_key, &resolved_b.lookup_key)
-            .is_some_and(|c| c.rhyme_type == RhymeType::Perfect);
+    let perfect_by_variant = is_stress_compatible_variant_perfect(
+        engine,
+        &resolved_a.lookup_key,
+        sig_a.as_ref(),
+        &resolved_b.lookup_key,
+        sig_b.as_ref(),
+    );
     if perfect_by_sig || perfect_by_variant {
         return Some(RhymeStrength::Perfect);
     }
@@ -707,7 +892,9 @@ pub fn classify_active_rhyme_pair(
             return Some(RhymeStrength::Slant);
         }
         if let (Some(sa), Some(sb)) = (&sig_a, &sig_b)
-            && (is_strong_slant_rhyme(sa, sb) || is_good_slant_suggestion(sa, sb))
+            && (is_strong_slant_rhyme(sa, sb)
+                || is_feminine_assonance_rhyme(sa, sb)
+                || is_good_slant_suggestion(sa, sb))
         {
             return Some(RhymeStrength::Slant);
         }
@@ -727,10 +914,13 @@ pub fn estimate_custom_rhyme_kind(
     let sig_b = resolved_b.phonemes.as_deref().map(extract_signature);
 
     if matches!((&sig_a, &sig_b), (Some(sa), Some(sb)) if is_perfect_rhyme(sa, sb))
-        || (resolved_a.lookup_key != resolved_b.lookup_key
-            && engine
-                .compare(&resolved_a.lookup_key, &resolved_b.lookup_key)
-                .is_some_and(|c| c.rhyme_type == RhymeType::Perfect))
+        || is_stress_compatible_variant_perfect(
+            engine,
+            &resolved_a.lookup_key,
+            sig_a.as_ref(),
+            &resolved_b.lookup_key,
+            sig_b.as_ref(),
+        )
     {
         return CustomRhymeKind::Perfect;
     }
@@ -770,6 +960,7 @@ pub fn suggest_rhymes(
     lookup_key: &str,
     original_normalized: &str,
     include_slant: bool,
+    expanded_vocab: bool,
     limit: usize,
 ) -> Vec<RhymeSuggestion> {
     let mut results: Vec<(RhymeSuggestion, u8, u32)> = Vec::new();
@@ -791,7 +982,7 @@ pub fn suggest_rhymes(
 
     #[derive(Clone, Copy)]
     enum PhoneticFilter {
-        None,
+        StressPerfect,
         StrongNear,
         GoodSlant,
     }
@@ -821,16 +1012,27 @@ pub fn suggest_rhymes(
             if boost <= 0
                 && let Some(tsig) = &target_sig
             {
+                let csig = extract_signature(&m.phonemes);
                 match filter {
-                    PhoneticFilter::None => {}
+                    PhoneticFilter::StressPerfect => {
+                        if !is_perfect_rhyme(tsig, &csig)
+                            && !is_stress_compatible_variant_perfect(
+                                engine,
+                                lookup_key,
+                                Some(tsig),
+                                &lower,
+                                Some(&csig),
+                            )
+                        {
+                            continue;
+                        }
+                    }
                     PhoneticFilter::StrongNear => {
-                        let csig = extract_signature(&m.phonemes);
                         if !is_strong_slant_rhyme(tsig, &csig) {
                             continue;
                         }
                     }
                     PhoneticFilter::GoodSlant => {
-                        let csig = extract_signature(&m.phonemes);
                         if !is_good_slant_suggestion(tsig, &csig) {
                             continue;
                         }
@@ -838,14 +1040,17 @@ pub fn suggest_rhymes(
                 }
             }
 
-            if let Some(rank) = common_words.rank(&lower) {
-                if rank <= max_rank || boost > 0 {
+            if let Some(rank) = common_words.rank_with_mode(&lower, expanded_vocab) {
+                if rank <= max_rank
+                    || boost > 0
+                    || (expanded_vocab && matches!(filter, PhoneticFilter::StressPerfect))
+                {
                     common.push((lower, m.syllables.max(1), rank));
                 }
             } else if boost > 0 {
                 common.push((lower, m.syllables.max(1), u32::MAX - 1));
             } else if allow_rare_fallback
-                && matches!(filter, PhoneticFilter::None)
+                && matches!(filter, PhoneticFilter::StressPerfect)
                 && lower.len() >= 4
             {
                 fallback.push((lower, m.syllables.max(1), u32::MAX));
@@ -899,7 +1104,7 @@ pub fn suggest_rhymes(
     for (word, syllables, rank) in collect_tier(
         perfect_raw,
         u32::MAX,
-        PhoneticFilter::None,
+        PhoneticFilter::StressPerfect,
         true,
         perfect_cap,
         &mut seen,

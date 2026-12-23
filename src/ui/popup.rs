@@ -24,6 +24,7 @@ pub enum InsertMode {
 pub struct RhymePopupState {
     pub target_word: String,
     pub target_normalized: String,
+    pub is_phrase: bool,
     pub target_syllables: usize,
     pub target_stress: Option<String>,
     pub source_label: &'static str,

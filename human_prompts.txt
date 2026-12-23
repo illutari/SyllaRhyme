@@ -1,0 +1,100 @@
+This project is for SyllaRhyme, a Rust based notepad editor that is designed to help users more easily create rhymes (for songs and poems).
+
+The premise behind it is simple: I want to create a "simple" note editor that can track the syllables of words (and easily display them below each word) and easily help a user find rhyming words or phrases to a selected word or phrase.
+
+For the style of the note editor, I'm looking for something similar to Omawrite (https://github.com/omacom/omawrite) where it's a largely empty or undisturbed notepad editor (compared to something like Notepad++ or Kate). The main differences between this editor and Omawrite are as follows:
+* We want to track syllables for words and/or lines (option to select one, or both). Displaying the syllables can be done in a few different ways
+  * For word syllables, it can be a small number display below each word, or a trigger action where hovering over a word shows the syllables for that word.
+  * For lines syllables, they can be displayed like line numbers (with a sectioned of area of the editor, designated for line numbers except it's the syllable count for the line rather than the actual line number)
+* We want to track rhymes between lines
+  * Most rhyming software is focused on the end rhyme, but I'm also focused on words that rhyme within the lines (not just the last words). We would need to come up with a rhyming scheme (either color coding, or underline styling/coloring) to indiciate when words rhyme with eachother between lines.
+* There should be an easy rhyme suggestion button/trigger/feature that suggests rhymes to either a word, or phrase based on what the user is looking for
+  * If going with a phrase based approach, would have to rely on the user selecting a phrase to try and rhyme for. I think for the time being, we should just try focusing on individual word rhyming (and if that works well, we can shift to phrase rhyming)
+  * At this time, I think either a right-click option (to suggest rhymes) or a CTRL+Space trigger (almost like an intellisense feature). Will need some sort of popup window displaying options (sorted from best to worst rhymes), that the user can easily cancel from
+
+In terms of the rhyming/dictionary system, I had initially imagined an offline system/catalog/index that we could refer back to -- is that a plausible idea without making our Rust binary file too large?
+
+All in all, for an end goal I'd like a note editor where the following rhyme:
+
+```
+Blood dripping on my face
+I got one man down
+Now slipping on my pace
+I see the light inbound
+```
+
+Would mean that dripping/sipping rhyme, face/pace rhyme, down/inbound rhyme, are all indicated as rhyming, and if the user wanted they could get different suggestions to match the "down" rhyme in place of "inbound". Though now that I think about the text above, if the user is on the word "inbound" but hasn't yet typed it out, hitting CTRL+Space should (in theory) trigger to suggest rhymes for the word "down". However, because there's so much variability in how rhymes work (and what rhymes between lines), rather than trying to auto detect/determine which word to rhyme against, we need to come up with a way so a user can "select" or "choose" a word to rhyme against without losing their cursor/caret position. So that way if the user has "I see the light " typed out, they should (somehow) be able to trigger a rhyme suggestion against the word down (such as a right click or hover action) without moving the caret from the position "light ".
+
+
+
+
+
+
+
+
+Testing worked pretty well, but I've got some notes/feedback:
+* First, let's ignore things in `[]` (that's used for stuff like `[Verse 1]`, `[Chorus]`, etc.)
+* Second, we need to review what we're including in the "rhymes" section. When I checked what rhymes for "been", it came back with hundreds of non-sense 1 syllable words. I don't know if we're counting the nonsense as "slang" words, but it's flooding out any legimate words I would've otherwise tried.
+
+
+
+
+
+
+
+
+That looks much better for the rhyme matching. Is there a way we can add a "ranking" system (so-to-speak), so a user can rank a word higher or lower on the list (or have a word removed entirely, like "line" listing "japan" as a slant rhyme... having the option to remove that rhyme matching)? The idea here being, if a user identifies a word that *shouldn't* be in the rhyme list, they can have it removed (and it won't show up in future sessions), and if there's a word *should* be ranked higher (maybe it's listed as a slant rhyme, when it's really a perfect rhyme) they can rank that higher? The current system feels *pretty* good, but I feel like we'd be fighting a "cat and mouse" game trying to refine the rhyming to perfect (though, it might be worth trying one more "refinement" of our rhyming schema/patterns).
+
+One major issue that needs fixing is there's a definite problem with the right-click functionality, in the sense that it doesn't keep the cursor at the previous point. So going back to the base example from `human_plan.md`, if my cursor is after the space in "light ", right clicking on "face" automatically moves the cursor to "face". So even if I wanted to select a rhyming word, it inserts that rhyming word at "face" (wherever I clicked in that word) instead of at my previous cursor point. Alt left-clicking also does the same "moving the cursor" effect. A quick fix for the right clicking would be to just use the *prior* cursor point, but ideally, I'd like both right click and alt click to *not* move the cursor.
+
+Let's also fix the line cursor height, so it's *not* including the syllable count below words as part of the cursor line. Currently it looks kind of weird, and I just realized it's because the cursor is extended below the word (to the bottom of the syllable number line).
+
+
+
+
+
+
+
+
+
+Nicely done. A few more bug fixes needed:
+* The up/down arrows are not showing for the rhyme suggestions
+* Let's fix the bottom setting buttons (lines/words/rhymes etc.) so they have more "fixed" or stationary/spaced positioning -- if I quickly click through Rhymes, the change in word length causes me to click the Words button next to it. Better spacing would prevent this from happening when the string length changes.
+* After using a suggested rhyme word (it correctly inserts in the good cursor position), it doesn't register the rhyme with the word it rhymes with. Changing the rhymes display *also* doesn't change/retrigger it to show as rhyming.
+
+
+
+That's a good working build, that I was just about to commit and merge until I noticed another issue during my testing: I'm currently running Omarchy, and I can run SyllaRhyme with no problems. But when I change desktops (so I have SyllaRhyme up on Left Monitor 4, and I switch to Left Monitor 1) it throws an error that wants me to terminate the program. What could be causing this, and how can we prevent this issue from continuing to occur?
+
+
+
+
+
+This is going to sound insane but... when I hover my mouse cursor over the editor window and it has focus (again, on Omarchy) it has this high pitched squeeling sound in the background. None of the other windows I have up are doing that. I'm not exactly sure it's related to something we've written into the program, but maybe there's some true cause to it? Does any of that make sense, and can we investigate (without just tearing apart and changing the program, looking for ghosts)?
+
+
+
+
+I want to add a new feature, so if a user ALT+Clicks a word, then the right click on another word, there should be an option to Add/Remove the target word to/from the rhymes list. Add should only be an option if not a rhyme (can we figure out near/slant/perfect on the fly?), and remove only an option if already a rhyme.
+
+Also, is it possible to make it so the user can import their own rhyming list of sorts? Don't take action for this part, let's just research and summarize our options.
+
+
+
+
+Let's set it as an option (the user can select/toggle) as to whether or not the same word should count as rhymes in the editor.
+
+Are there other Rhyme Overrides online we should be using/testing against? One that I keep going back to is Eminem's "Lose Yourself" lyrics, which have a lot of rhymes that (in my opinion don't necessarily seem to fit). I kind of want to use that as a baseline for whether or not our rhyming scheme is good (there *should* be a lot of assessments of his raps online), but it's copyrighted material and I definitely don't want to be writing out the lyrics (or tests that include the copyrighted lyrics) in our git repo (as we use the unlicense repo).
+
+I have added it (and a few of my own songs) under `TestLyrics` folder -- let's make sure we're excluding those from our git repo (and not writing any tests for those specific lyrics). Let's try to use those lyrics to refine how our rhyming works to filter out faulty rhymes (or to include ones not currently being included).
+
+
+
+
+
+
+
+
+
+===
+

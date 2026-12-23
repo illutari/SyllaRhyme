@@ -644,6 +644,77 @@ fn paint_word_overlays(
         FontFamily::Monospace,
     );
 
+    // Track words covered by a continuous multi-word phrase underline so we draw one unified
+    // unbroken underline across the phrase instead of disjoint word-by-word dashes.
+    let mut in_phrase_span = vec![false; analysis.words.len()];
+    for span in &analysis.phrase_spans {
+        let color = palette.rhyme_color(span.color_index);
+        let is_spotlighted = hovered_rhyme_group == Some(span.group_id);
+
+        // Group segments belonging to words in this phrase by visual row (`baseline_y`) so
+        // soft-wrapped phrases still draw one clean continuous line per visual row.
+        let mut row_spans: Vec<(f32, f32, f32, f32, f32)> = Vec::new(); // (min_x, max_x, min_y, max_y, baseline_y)
+        for widx in span.first_word_idx..=span.last_word_idx {
+            if widx < in_phrase_span.len() {
+                in_phrase_span[widx] = true;
+            }
+            let Some(wr) = word_rects.get(widx) else {
+                continue;
+            };
+            for seg in &wr.segments {
+                if let Some(existing) = row_spans
+                    .iter_mut()
+                    .find(|(_, _, _, _, by)| (*by - seg.baseline_y).abs() < 2.0)
+                {
+                    existing.0 = existing.0.min(seg.rect.min.x);
+                    existing.1 = existing.1.max(seg.rect.max.x);
+                    existing.2 = existing.2.min(seg.rect.min.y);
+                    existing.3 = existing.3.max(seg.rect.max.y);
+                } else {
+                    row_spans.push((
+                        seg.rect.min.x,
+                        seg.rect.max.x,
+                        seg.rect.min.y,
+                        seg.rect.max.y,
+                        seg.baseline_y,
+                    ));
+                }
+            }
+        }
+
+        for (x0, x1, y0, y1, baseline_y) in row_spans {
+            if is_spotlighted {
+                let pill = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
+                    .expand2(Vec2::new(3.5, 1.5));
+                painter.rect_filled(
+                    pill,
+                    CornerRadius::same(4),
+                    palette.rhyme_tint(span.color_index),
+                );
+            }
+            let underline_y = baseline_y + 3.5;
+            match span.strength {
+                RhymeStrength::Perfect => {
+                    painter.line_segment(
+                        [Pos2::new(x0, underline_y), Pos2::new(x1, underline_y)],
+                        Stroke::new(2.1_f32, color),
+                    );
+                }
+                RhymeStrength::Slant => {
+                    draw_dashed_line(
+                        painter,
+                        x0,
+                        x1,
+                        underline_y,
+                        4.5,
+                        3.0,
+                        Stroke::new(1.9_f32, color.gamma_multiply(0.88)),
+                    );
+                }
+            }
+        }
+    }
+
     for wr in word_rects {
         let Some(word) = analysis.words.get(wr.word_idx) else {
             continue;
@@ -655,9 +726,11 @@ fn paint_word_overlays(
         let is_pinned = pinned_word_idx == Some(wr.word_idx);
         let is_spotlighted =
             hovered_rhyme_group.is_some() && word.rhyme_group == hovered_rhyme_group;
+        let covered_by_phrase = in_phrase_span.get(wr.word_idx).copied().unwrap_or(false);
 
         for seg in &wr.segments {
-            if is_spotlighted
+            if !covered_by_phrase
+                && is_spotlighted
                 && let Some(group_id) = word.rhyme_group
                 && let Some(group) = analysis.rhyme_groups.get(group_id)
             {
@@ -680,7 +753,8 @@ fn paint_word_overlays(
                 );
             }
 
-            if let (Some(group_id), Some(strength)) = (word.rhyme_group, word.rhyme_strength)
+            if !covered_by_phrase
+                && let (Some(group_id), Some(strength)) = (word.rhyme_group, word.rhyme_strength)
                 && let Some(group) = analysis.rhyme_groups.get(group_id)
             {
                 let color = palette.rhyme_color(group.color_index);

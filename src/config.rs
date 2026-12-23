@@ -56,6 +56,56 @@ impl WordSyllableMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RhymeProfile {
+    /// Original word-only rhyming engine using the 22.8K common English list (clean fallback).
+    ClassicWord,
+    /// Multi-word phrase & mosaic cadence engine using common English + lyrical contractions.
+    PhraseMosaic,
+    /// Phrase & mosaic engine backed by the expanded ~173K verified English dictionary.
+    ExpandedLiterary,
+}
+
+impl RhymeProfile {
+    pub const ALL: [Self; 3] = [
+        Self::PhraseMosaic,
+        Self::ClassicWord,
+        Self::ExpandedLiterary,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClassicWord => "Classic (Word)",
+            Self::PhraseMosaic => "Phrase + Mosaic",
+            Self::ExpandedLiterary => "Expanded (Literary + Phrase)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::ClassicWord => "Classic",
+            Self::PhraseMosaic => "Phrase",
+            Self::ExpandedLiterary => "Expanded",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ClassicWord => "Individual word rhymes only (22.8K common words)",
+            Self::PhraseMosaic => "Multi-word phrase & mosaic rhymes (22.8K common + lyrical)",
+            Self::ExpandedLiterary => "Phrase & mosaic rhymes + full 173K verified dictionary",
+        }
+    }
+
+    pub fn uses_phrases(self) -> bool {
+        matches!(self, Self::PhraseMosaic | Self::ExpandedLiterary)
+    }
+
+    pub fn uses_expanded_vocab(self) -> bool {
+        matches!(self, Self::ExpandedLiterary)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -65,6 +115,8 @@ pub struct AppConfig {
     pub word_syllable_mode: WordSyllableMode,
     pub rhyme_scope: RhymeScope,
     pub include_slant_rhymes: bool,
+    pub highlight_same_word_rhymes: bool,
+    pub rhyme_profile: RhymeProfile,
 }
 
 impl Default for AppConfig {
@@ -76,6 +128,8 @@ impl Default for AppConfig {
             word_syllable_mode: WordSyllableMode::Inline,
             rhyme_scope: RhymeScope::Stanza,
             include_slant_rhymes: true,
+            highlight_same_word_rhymes: false,
+            rhyme_profile: RhymeProfile::PhraseMosaic,
         }
     }
 }

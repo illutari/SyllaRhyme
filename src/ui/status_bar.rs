@@ -16,7 +16,11 @@ pub enum StatusBarAction {
     OpenFile,
     SaveFile,
     SaveFileAs,
+    Undo,
+    Redo,
     LoadExample,
+    OpenAbout,
+    OpenReleaseNotes,
     ClearPin,
     SetProfile(RhymeProfile),
     ExportOverrides,
@@ -31,6 +35,8 @@ pub fn show_status_bar(
     ctx: &egui::Context,
     file_label: &str,
     is_dirty: bool,
+    can_undo: bool,
+    can_redo: bool,
     has_override_backup: bool,
     pinned_word: Option<&str>,
     status_toast: Option<&str>,
@@ -77,6 +83,21 @@ pub fn show_status_bar(
                         }
                         if ui.button("Save As...    Ctrl+Shift+S").clicked() {
                             action = StatusBarAction::SaveFileAs;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(can_undo, egui::Button::new("Undo                Ctrl+Z"))
+                            .clicked()
+                        {
+                            action = StatusBarAction::Undo;
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(can_redo, egui::Button::new("Redo                Ctrl+Y"))
+                            .clicked()
+                        {
+                            action = StatusBarAction::Redo;
                             ui.close();
                         }
                         ui.separator();
@@ -167,6 +188,24 @@ pub fn show_status_bar(
                         }
                         if ui.button("Reset to Default...").clicked() {
                             action = StatusBarAction::OpenResetOverridesModal;
+                            ui.close();
+                        }
+                    },
+                );
+
+                // Help / Info menu (Release Notes + About SyllaRhyme).
+                ui.menu_button(
+                    egui::RichText::new("Help")
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    |ui| {
+                        ui.set_min_width(180.0);
+                        if ui.button("Release Notes").clicked() {
+                            action = StatusBarAction::OpenReleaseNotes;
+                            ui.close();
+                        }
+                        if ui.button("About SyllaRhyme").clicked() {
+                            action = StatusBarAction::OpenAbout;
                             ui.close();
                         }
                     },

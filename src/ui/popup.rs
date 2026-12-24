@@ -35,6 +35,7 @@ pub struct RhymePopupState {
     /// `None` = All, `Some(1)` = 1 syl, `Some(2)` = 2 syl, `Some(3)` = 3 syl, `Some(4)` = 4+ syl.
     pub syllable_filter: Option<usize>,
     pub selected_idx: usize,
+    pub scroll_to_selected: bool,
     pub opened_this_frame: bool,
 }
 
@@ -133,15 +134,19 @@ pub fn handle_popup_keyboard(ctx: &egui::Context, popup: &mut RhymePopupState) -
 
         if input.consume_key(Modifiers::NONE, Key::ArrowDown) && count > 0 {
             popup.selected_idx = (popup.selected_idx + 1) % count;
+            popup.scroll_to_selected = true;
         }
         if input.consume_key(Modifiers::NONE, Key::ArrowUp) && count > 0 {
             popup.selected_idx = (popup.selected_idx + count - 1) % count;
+            popup.scroll_to_selected = true;
         }
         if input.consume_key(Modifiers::NONE, Key::PageDown) && count > 0 {
             popup.selected_idx = (popup.selected_idx + 6).min(count - 1);
+            popup.scroll_to_selected = true;
         }
         if input.consume_key(Modifiers::NONE, Key::PageUp) && count > 0 {
             popup.selected_idx = popup.selected_idx.saturating_sub(6);
+            popup.scroll_to_selected = true;
         }
 
         let accept = input.consume_key(Modifiers::NONE, Key::Enter)
@@ -367,11 +372,13 @@ pub fn show_rhyme_popup(
                                         Sense::hover(),
                                     );
 
-                                    let pointer_in_row = ui.ctx().input(|i| {
-                                        i.pointer
-                                            .hover_pos()
-                                            .is_some_and(|p| row_rect.contains(p))
-                                    });
+                                    let visible_row_rect = row_rect.intersect(ui.clip_rect());
+                                    let pointer_in_row = visible_row_rect.is_positive()
+                                        && ui.ctx().input(|i| {
+                                            i.pointer
+                                                .hover_pos()
+                                                .is_some_and(|p| visible_row_rect.contains(p))
+                                        });
                                     if pointer_in_row && !popup.opened_this_frame {
                                         popup.selected_idx = row_i;
                                     }
@@ -382,10 +389,13 @@ pub fn show_rhyme_popup(
                                             CornerRadius::same(5),
                                             palette.popup_selected_bg,
                                         );
-                                        if row_rect.min.y < ui.clip_rect().min.y
-                                            || row_rect.max.y > ui.clip_rect().max.y
-                                        {
-                                            row_resp.scroll_to_me(None);
+                                        if popup.scroll_to_selected {
+                                            if row_rect.min.y < ui.clip_rect().min.y
+                                                || row_rect.max.y > ui.clip_rect().max.y
+                                            {
+                                                row_resp.scroll_to_me(None);
+                                            }
+                                            popup.scroll_to_selected = false;
                                         }
                                     }
 

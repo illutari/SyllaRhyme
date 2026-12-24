@@ -1,6 +1,25 @@
+use std::io::Read;
+
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};
+use flate2::read::GzDecoder;
 
 use crate::config::ThemeMode;
+
+const APP_ICON_RGBA_GZ: &[u8] = include_bytes!("../assets/icons/syllarhyme_128_rgba.gz");
+pub const APP_ICON_SIZE: u32 = 128;
+
+/// Decode the embedded 128×128 RGBA SyllaRhyme app icon (for OS window icon and About modal).
+pub fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let expected = (APP_ICON_SIZE as usize) * (APP_ICON_SIZE as usize) * 4;
+    let mut decoder = GzDecoder::new(APP_ICON_RGBA_GZ);
+    let mut rgba = Vec::with_capacity(expected);
+    decoder.read_to_end(&mut rgba).ok()?;
+    if rgba.len() == expected {
+        Some((rgba, APP_ICON_SIZE, APP_ICON_SIZE))
+    } else {
+        None
+    }
+}
 
 /// Calm, Omawrite-inspired color palette for SyllaRhyme.
 #[derive(Debug, Clone, Copy)]
@@ -144,4 +163,21 @@ pub fn apply_theme(
     }
 
     palette
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_with_transparent_corners() {
+        let (rgba, w, h) = load_app_icon_rgba().expect("embedded icon should decode");
+        assert_eq!(w, APP_ICON_SIZE);
+        assert_eq!(h, APP_ICON_SIZE);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        // Top-left corner pixel is transparent, center pixel is opaque.
+        assert_eq!(rgba[3], 0);
+        let center_alpha = rgba[((h / 2) * w + (w / 2)) as usize * 4 + 3];
+        assert_eq!(center_alpha, 255);
+    }
 }

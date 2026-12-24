@@ -122,5 +122,67 @@ Then for the right click popup option, we need to change the keybind text for "P
 Alright, now time for a UI change: I want to change the scrollbar so it matches the feature as shown in Visual Studio Code and the Kate editor. It should have the normal scrollbar, but to the left of that there should be very small version of the text from the editor that the user can use to click and select, or drag, or scroll on that section to quickly move the scrollbar (outside of just the normal scrollbar visual). Can we setup this same functionality with our app? See the .png screenshot in our base SyllaRhyme project directory.
 
 
+
+
+At this point, I think we've got *pretty* much everything that was wanted/needed built out, now I think it's going to be largely a game of refining word rhymes and rhyming suggestions, as I come across them (and other users report them).
+
+That said, I think there are a few more items needed just to polish things off:
+* We have CTRL+Z undo functionality, but what about redo functionality? Let's make sure both are built into the program natively (rather than relying solely on OS functions)
+* I want to create 2 new popup windows: An about page (which just displays basic information about the app like github repo https://github.com/illutari/SyllaRhyme and created by Illutari, see other creations https://illutari.xyz/ etc.), and a release notes page that can be used to list updates to the program
+* Let's double check the "double click" functionality that's used to select a word -- during my testing, sometimes it seemed like double click wasn't selecting words properly, but then during other times it did work. Let's double check if there's something preventing it from working all the time
+
+After both of those are implemented, let's start looking into what is needed to:
+* Build this out so it can have installer type files (or just simple executable files -- I think we don't necessarily *need* to install so I'd like to offer both an installer version and portable version)
+* Build out the release process with my github repo
+
+
+
+
+
+We do not yet have an icon, so would need to have one created. Something related to musical symbols, syllables, rhyming, etc. Make it cool looking, something that indicates it's a musical notepad writer (without having to *know* what SyllaRhyme is)
+
+For the linux installers -- yes, I'd like `.deb`, `.AppImage` and an arch pkgbuild. For windows it would be the traditional .exe installer. I do have my doubts/hesitations though, initially I was thinking of using the installers so the user's could auto update through more official means. Would we also be building something out for a program "updater" that can go out to Github and check for the latest release? This would have to work cross-platform.
+
+My initial idea with .deb and the likes is that the user could just do normal `sudo apt update` + `sudo apt upgrade` to perform a update to the program (same idea for arch, etc). Am I thinking about this the wrong way? Should we be building the updater/installer *into* the program itself, rather than trying to go through those official package/repo routes?
+
+We need the icon, so let's work on that. But let's research and summarize the other questions/problems posed.
+
+
+
+
+
+I think those icons look pretty good (and let's keep them for now), but can we try another round of icons where it's mainly a combination of the music note and the pen? I want to get another preview/idea before making a decision there.
+
+Let's set aside the relase process (document our findings/plan/recommendations under `release_plan.md`) for the time being. Going back to the double click options, it works pretty well with the current setup, but one issue I have is -- normal flow (in other apps like Kate/VS Code) allows you to double click and hold + drag to select *both* that word (that is selected via double click) as well as other words you drag to in the line (or in other lines). Our double click fix makes the normal double click work (and triple click to select line works well), but the double click and drag does not work. Let's fix that.
+
+
+
+The double click and drag works well, but visually it doesn't appear until *after* the user has finished it's click and drag selection. Let's change it so the user can see what they are selecting *as* they are double click-dragging to select (similar to how single click drag shows immediately what you're selecting).
+
+Let's also make a 3rd attempt at an app icon. I'm not really a fan of attempt #2, so let's get rid of that -- but still want to create a clean icon that has a Musical note and a pen interacting/mixing or stacking with eachother
+
+
+
+Nice, that works much better. Something else to change (that I noticed during my testing) -- if a user selects and invdividual word and then right clicks, gets a suggestion from another word, it replaces the selected word with the suggested word (good behavior). If however I have multiple words selected, and perform the same rhyme suggestion replacement, it appends the suggested word to the end of the selected text rather than replacing it. Let's fix that.
+
+Also, stumbled upon some more words that need better rhyme matching (where they have few suggestions, or none at all):
+* visually
+* doesn't
+* mixing (maybe there's only 3 items that *do* match? Feels like there should be more tho)
+* musical
+
+Again, is there a broader fix we should be looking to why these don't show up with rhymes (and perhaps it'll fix other rhyming words we haven't yet caught as issues)?
+
+Finally, for the rhyme suggestion popup window, if the user moves the cursor above or below the window it automatically scrolls through the words in the window. Let's stop this behavior from happening (so the user doesn't accidentally lose their place if they move the cursor off the popup)
+
+Oh, and let's try the image generation again since it failed last time.
+
+
+
+
+
+
+
+
 ===
 

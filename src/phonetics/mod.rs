@@ -16,8 +16,9 @@ use self::phrases::{
     MosaicIndex, RhymePhraseSpan, detect_phrase_and_mosaic_rhymes, suggest_phrase_rhymes,
 };
 use self::rhymes::{
-    RhymeGroup, RhymeScope, RhymeStrength, RhymeSuggestion, classify_active_rhyme_pair,
-    detect_rhyme_groups, estimate_custom_rhyme_kind, raw_final_tail_key, suggest_rhymes,
+    FeminineVocabEntry, RhymeGroup, RhymeScope, RhymeStrength, RhymeSuggestion,
+    build_feminine_vocab, classify_active_rhyme_pair, detect_rhyme_groups,
+    estimate_custom_rhyme_kind, raw_final_tail_key, suggest_rhymes,
 };
 use self::syllables::{ResolvedWord, resolve_word};
 use self::tokenizer::{LineSpan, WordToken, normalize_word, tokenize_document};
@@ -91,6 +92,7 @@ pub struct PhoneticEngine {
     inner: Phonetik,
     common_words: CommonWordList,
     tail_bridges: Option<HashMap<String, String>>,
+    feminine_vocab: Option<Vec<FeminineVocabEntry>>,
     mosaic_index: Option<MosaicIndex>,
     word_cache: HashMap<String, ResolvedWord>,
 }
@@ -101,6 +103,7 @@ impl PhoneticEngine {
             inner: Phonetik::new(),
             common_words: CommonWordList::load(),
             tail_bridges: None,
+            feminine_vocab: None,
             mosaic_index: None,
             word_cache: HashMap::with_capacity(2048),
         }
@@ -134,6 +137,12 @@ impl PhoneticEngine {
             }
         }
         self.tail_bridges = Some(map);
+    }
+
+    fn ensure_feminine_vocab(&mut self) {
+        if self.feminine_vocab.is_none() {
+            self.feminine_vocab = Some(build_feminine_vocab(&self.inner, &self.common_words));
+        }
     }
 
     fn ensure_mosaic_index(&mut self) {
@@ -281,13 +290,16 @@ impl PhoneticEngine {
             self.common_words.ensure_expanded_loaded();
         }
         self.ensure_tail_bridges();
+        self.ensure_feminine_vocab();
         let norm = normalize_word(word);
         let resolved = self.resolve(&norm);
         let tail_bridges = self.tail_bridges.as_ref().unwrap();
+        let feminine_vocab = self.feminine_vocab.as_deref().unwrap();
         let suggestions = suggest_rhymes(
             &self.inner,
             &self.common_words,
             tail_bridges,
+            feminine_vocab,
             overrides,
             resolved.phonemes.as_deref(),
             &resolved.lookup_key,
@@ -311,13 +323,16 @@ impl PhoneticEngine {
             self.common_words.ensure_expanded_loaded();
         }
         self.ensure_tail_bridges();
+        self.ensure_feminine_vocab();
         self.ensure_mosaic_index();
         let tail_bridges = self.tail_bridges.as_ref().unwrap();
+        let feminine_vocab = self.feminine_vocab.as_deref().unwrap();
         let mosaic_index = self.mosaic_index.as_ref().unwrap();
         suggest_phrase_rhymes(
             &self.inner,
             &self.common_words,
             tail_bridges,
+            feminine_vocab,
             mosaic_index,
             overrides,
             phrase,
@@ -1074,5 +1089,82 @@ I see the light inbound";
         assert!(rewind_sugs.iter().any(|s| s.word == "mind" && s.kind_label == "perfect"));
         assert!(rewind_sugs.iter().any(|s| s.word == "blind" && s.kind_label == "perfect"));
         assert!(rewind_sugs.iter().any(|s| s.word == "behind" && s.kind_label == "perfect"));
+    }
+
+    #[test]
+    fn feminine_and_polysyllabic_words_suggest_rich_rhymes_that_highlight_in_editor() {
+        let mut engine = PhoneticEngine::new();
+        let overrides = RhymeOverrides::default();
+
+        // mixing: perfects (fixing) + strong near rhymes (missing, kicking, wishing, slipping...)
+        let (_, mixing) = engine.suggest_rhymes_for_word("mixing", &overrides, true, false, 30);
+        let m_words: Vec<&str> = mixing.iter().map(|s| s.word.as_str()).collect();
+        assert!(m_words.contains(&"fixing"));
+        assert!(m_words.contains(&"missing"));
+        assert!(m_words.contains(&"kicking"));
+        assert!(m_words.len() >= 15);
+
+        // doesn't: dozen/cousin + near/slant (wasn't, isn't, sudden, pleasant...)
+        let (_, doesnt) = engine.suggest_rhymes_for_word("doesn't", &overrides, true, false, 30);
+        let d_words: Vec<&str> = doesnt.iter().map(|s| s.word.as_str()).collect();
+        assert!(d_words.contains(&"cousin"));
+        assert!(d_words.contains(&"dozen"));
+        assert!(d_words.contains(&"wasn't") || d_words.contains(&"pleasant"));
+        assert!(d_words.len() >= 10);
+
+        // visually: literally/typically/physically + usually/casually/eventually...
+        let (_, visually) = engine.suggest_rhymes_for_word("visually", &overrides, true, false, 60);
+        let v_words: Vec<&str> = visually.iter().map(|s| s.word.as_str()).collect();
+        assert!(v_words.contains(&"literally"));
+        assert!(v_words.contains(&"typically"));
+        assert!(v_words.contains(&"usually"));
+        assert!(v_words.contains(&"physically"));
+        assert!(v_words.len() >= 25);
+
+        // musical: beautiful/cubicle/usual + physical/whimsical/magical/critical...
+        let (_, musical) = engine.suggest_rhymes_for_word("musical", &overrides, true, false, 60);
+        let mu_words: Vec<&str> = musical.iter().map(|s| s.word.as_str()).collect();
+        assert!(mu_words.contains(&"beautiful"));
+        assert!(mu_words.contains(&"cubicle"));
+        assert!(mu_words.contains(&"physical"));
+        assert!(mu_words.contains(&"whimsical"));
+        assert!(mu_words.len() >= 25);
+
+        // Verify suggested rhymes actually register as rhyming in document analysis too!
+        for (target, sugs) in [
+            ("mixing", &mixing),
+            ("doesn't", &doesnt),
+            ("visually", &visually),
+            ("musical", &musical),
+        ] {
+            for sug in sugs.iter().take(12) {
+                let text = format!("Line {target}\nNext {}", sug.word);
+                let analysis = engine.analyze_document(
+                    &text,
+                    &overrides,
+                    RhymeScope::Stanza,
+                    true,
+                    false,
+                    RhymeProfile::ClassicWord,
+                );
+                let g_t = analysis
+                    .words
+                    .iter()
+                    .find(|w| w.token.normalized == target)
+                    .and_then(|w| w.rhyme_group);
+                let g_s = analysis
+                    .words
+                    .iter()
+                    .find(|w| w.token.normalized == sug.word)
+                    .and_then(|w| w.rhyme_group);
+                assert!(
+                    g_t.is_some() && g_t == g_s,
+                    "suggested '{}' ({}) for '{}' did not highlight in editor",
+                    sug.word,
+                    sug.kind_label,
+                    target
+                );
+            }
+        }
     }
 }

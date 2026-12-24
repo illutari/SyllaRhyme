@@ -8,11 +8,13 @@ use eframe::egui::{
 };
 
 use crate::config::{AppConfig, RhymeProfile};
+use crate::history::UndoHistory;
 use crate::phonetics::overrides::{ImportMode, RhymeOverrides};
 use crate::phonetics::tokenizer::{normalize_word, tokenize_document};
 use crate::phonetics::{DocumentAnalysis, PhoneticEngine};
 use crate::theme::{Palette, apply_theme};
 use crate::ui::editor::{EditorAction, show_editor};
+use crate::ui::modals::{show_about_modal, show_release_notes_modal};
 use crate::ui::popup::{
     ContextMenuAction, InsertMode, PinnedWordRelation, PopupOutcome, RhymePopupState,
     WordContextMenu, fallback_anchor, handle_popup_keyboard, show_rhyme_popup,
@@ -43,6 +45,7 @@ enum PendingAction {
 
 pub struct SyllaRhymeApp {
     text: String,
+    history: UndoHistory,
     file_path: Option<PathBuf>,
     uses_crlf: bool,
     is_dirty: bool,
@@ -69,6 +72,8 @@ pub struct SyllaRhymeApp {
     unsaved_dialog_focus: usize,
     unsaved_dialog_opened_this_frame: bool,
     reset_modal_profile: Option<RhymeProfile>,
+    show_about: bool,
+    show_release_notes: bool,
     allow_close: bool,
     status_toast: Option<(String, Instant)>,
 
@@ -119,8 +124,11 @@ impl SyllaRhymeApp {
             config.rhyme_profile,
         );
 
+        let history = UndoHistory::new(text.clone(), 0);
+
         Self {
             text,
+            history,
             file_path,
             uses_crlf,
             is_dirty: false,
@@ -143,6 +151,8 @@ impl SyllaRhymeApp {
             unsaved_dialog_focus: 0,
             unsaved_dialog_opened_this_frame: false,
             reset_modal_profile: None,
+            show_about: false,
+            show_release_notes: false,
             allow_close: false,
             status_toast,
             applied_dark_theme: None,
@@ -241,6 +251,17 @@ impl SyllaRhymeApp {
             .unwrap_or_else(|| self.text.chars().count())
     }
 
+    fn active_selection_bounds(&self) -> Option<(usize, usize)> {
+        let range = self.last_caret?;
+        if range.primary.index == range.secondary.index {
+            return None;
+        }
+        Some((
+            range.primary.index.min(range.secondary.index),
+            range.primary.index.max(range.secondary.index),
+        ))
+    }
+
     /// Open rhyme popup targeting a specific word (e.g. from right-click or pin)
     /// while preserving the editor's caret position for insertion.
     fn open_popup_for_word(
@@ -276,6 +297,7 @@ impl SyllaRhymeApp {
             filter_text: String::new(),
             syllable_filter: None,
             selected_idx: 0,
+            scroll_to_selected: false,
             opened_this_frame: true,
         });
     }
@@ -316,6 +338,7 @@ impl SyllaRhymeApp {
             filter_text: String::new(),
             syllable_filter: None,
             selected_idx: 0,
+            scroll_to_selected: false,
             opened_this_frame: true,
         });
     }
@@ -347,7 +370,8 @@ impl SyllaRhymeApp {
             PopupOutcome::None => {}
             PopupOutcome::Accepted { word, insert_mode } => {
                 let new_caret = apply_rhyme_insertion(&mut self.text, &word, insert_mode);
-                self.is_dirty = true;
+                self.history.push_discrete(&self.text, new_caret);
+                self.is_dirty = !self.history.is_at_saved_state();
                 self.analysis_dirty = true;
                 self.pending_caret = Some(CCursorRange::one(CCursor::new(new_caret)));
                 self.request_editor_focus = true;
@@ -368,6 +392,7 @@ impl SyllaRhymeApp {
                         .position(|&idx| p.all_suggestions[idx].word == word)
                     {
                         p.selected_idx = new_pos;
+                        p.scroll_to_selected = true;
                     }
                     let dir = if delta > 0 { "higher" } else { "lower" };
                     self.set_toast(format!(
@@ -453,15 +478,22 @@ impl SyllaRhymeApp {
         // 1. If a rhyme target is pinned, rhyme against the pinned word without moving caret.
         if let Some(pinned) = self.pinned_target.clone() {
             let pinned_idx = self.resolved_pinned_word_idx();
-            let insert_mode = match caret_word_idx {
-                Some(widx) if Some(widx) != pinned_idx => {
-                    let tok = &self.analysis.words[widx].token;
-                    InsertMode::ReplaceWord {
-                        char_start: tok.char_start,
-                        char_end: tok.char_end,
-                    }
+            let insert_mode = if let Some((char_start, char_end)) = self.active_selection_bounds() {
+                InsertMode::ReplaceWord {
+                    char_start,
+                    char_end,
                 }
-                _ => InsertMode::InsertAtCaret { caret_char },
+            } else {
+                match caret_word_idx {
+                    Some(widx) if Some(widx) != pinned_idx => {
+                        let tok = &self.analysis.words[widx].token;
+                        InsertMode::ReplaceWord {
+                            char_start: tok.char_start,
+                            char_end: tok.char_end,
+                        }
+                    }
+                    _ => InsertMode::InsertAtCaret { caret_char },
+                }
             };
             self.open_popup_for_word(ctx, pinned.raw_word, pinned_idx, "pinned", insert_mode);
             return;
@@ -499,8 +531,36 @@ impl SyllaRhymeApp {
         self.set_toast("Right-click or Alt+Click a word to target rhymes");
     }
 
+    fn perform_undo(&mut self) {
+        if let Some(snap) = self.history.undo() {
+            self.text = snap.text.clone();
+            let caret = snap.caret_char.min(self.text.chars().count());
+            self.pending_caret = Some(CCursorRange::one(CCursor::new(caret)));
+            self.is_dirty = !self.history.is_at_saved_state();
+            self.analysis_dirty = true;
+            self.rhyme_popup = None;
+            self.context_menu = None;
+            self.request_editor_focus = true;
+        }
+    }
+
+    fn perform_redo(&mut self) {
+        if let Some(snap) = self.history.redo() {
+            self.text = snap.text.clone();
+            let caret = snap.caret_char.min(self.text.chars().count());
+            self.pending_caret = Some(CCursorRange::one(CCursor::new(caret)));
+            self.is_dirty = !self.history.is_at_saved_state();
+            self.analysis_dirty = true;
+            self.rhyme_popup = None;
+            self.context_menu = None;
+            self.request_editor_focus = true;
+        }
+    }
+
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let mut trigger_rhymes = false;
+        let mut do_undo = false;
+        let mut do_redo = false;
         let mut do_new = false;
         let mut do_open = false;
         let mut do_save = false;
@@ -509,6 +569,15 @@ impl SyllaRhymeApp {
         let mut clear_pin_on_esc = false;
 
         ctx.input_mut(|input| {
+            // Native Undo (Ctrl+Z) and Redo (Ctrl+Y or Ctrl+Shift+Z), intercepted before TextEdit.
+            if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || input.consume_key(Modifiers::COMMAND, Key::Y)
+            {
+                do_redo = true;
+            } else if input.consume_key(Modifiers::COMMAND, Key::Z) {
+                do_undo = true;
+            }
+
             // Ctrl+Space opens IntelliSense rhyme suggestions (strip any stray space text event).
             if input.consume_key(Modifiers::CTRL, Key::Space) {
                 input
@@ -580,6 +649,12 @@ impl SyllaRhymeApp {
             self.pinned_target = None;
             self.set_toast("Cleared pinned rhyme target");
         }
+        if do_undo {
+            self.perform_undo();
+        }
+        if do_redo {
+            self.perform_redo();
+        }
         if trigger_rhymes {
             self.trigger_ctrl_space_rhymes(ctx);
         }
@@ -617,6 +692,7 @@ impl SyllaRhymeApp {
         match action {
             PendingAction::NewFile => {
                 self.text.clear();
+                self.history.reset(String::new(), 0);
                 self.file_path = None;
                 self.uses_crlf = false;
                 self.is_dirty = false;
@@ -638,6 +714,7 @@ impl SyllaRhymeApp {
                         Ok(raw) => {
                             self.uses_crlf = raw.contains("\r\n");
                             self.text = raw.replace("\r\n", "\n");
+                            self.history.reset(self.text.clone(), 0);
                             self.file_path = Some(path);
                             self.is_dirty = false;
                             self.pinned_target = None;
@@ -657,6 +734,8 @@ impl SyllaRhymeApp {
             }
             PendingAction::LoadExample => {
                 self.text = EXAMPLE_POEM.to_string();
+                let end_char = self.text.chars().count();
+                self.history.reset(self.text.clone(), end_char);
                 self.file_path = None;
                 self.uses_crlf = false;
                 self.is_dirty = false;
@@ -664,7 +743,6 @@ impl SyllaRhymeApp {
                 self.rhyme_popup = None;
                 self.context_menu = None;
                 self.analysis_dirty = true;
-                let end_char = self.text.chars().count();
                 self.pending_caret = Some(CCursorRange::one(CCursor::new(end_char)));
                 self.request_editor_focus = true;
                 self.set_toast("Loaded example poem");
@@ -708,6 +786,7 @@ impl SyllaRhymeApp {
         match fs::write(&target_path, content_to_write) {
             Ok(()) => {
                 self.file_path = Some(target_path);
+                self.history.mark_saved();
                 self.is_dirty = false;
                 let name = self.file_display_name();
                 self.set_toast(format!("Saved {name}"));
@@ -981,8 +1060,12 @@ impl eframe::App for SyllaRhymeApp {
             self.rhyme_popup = slot;
         }
 
-        // 2. Global keyboard shortcuts (Ctrl+Space, file ops, zoom, toggles).
-        if self.pending_confirm.is_none() {
+        // 2. Global keyboard shortcuts (Ctrl+Z/Y, Ctrl+Space, file ops, zoom, toggles).
+        let any_modal_open = self.pending_confirm.is_some()
+            || self.reset_modal_profile.is_some()
+            || self.show_about
+            || self.show_release_notes;
+        if !any_modal_open {
             self.handle_global_shortcuts(ctx);
         }
 
@@ -991,12 +1074,16 @@ impl eframe::App for SyllaRhymeApp {
         // 3. Slim Omawrite-inspired bottom status & toggle bar.
         let file_label = self.file_display_name();
         let has_backup = RhymeOverrides::has_backup();
+        let can_undo = self.history.can_undo();
+        let can_redo = self.history.can_redo();
         let pinned_label = self.pinned_target.as_ref().map(|p| p.raw_word.clone());
         let toast_str = self.current_toast().map(ToString::to_string);
         let bar_action = show_status_bar(
             ctx,
             &file_label,
             self.is_dirty,
+            can_undo,
+            can_redo,
             has_backup,
             pinned_label.as_deref(),
             toast_str.as_deref(),
@@ -1014,7 +1101,21 @@ impl eframe::App for SyllaRhymeApp {
             StatusBarAction::SaveFileAs => {
                 self.save_file(true);
             }
+            StatusBarAction::Undo => self.perform_undo(),
+            StatusBarAction::Redo => self.perform_redo(),
             StatusBarAction::LoadExample => self.request_action(PendingAction::LoadExample),
+            StatusBarAction::OpenAbout => {
+                self.rhyme_popup = None;
+                self.context_menu = None;
+                self.show_release_notes = false;
+                self.show_about = true;
+            }
+            StatusBarAction::OpenReleaseNotes => {
+                self.rhyme_popup = None;
+                self.context_menu = None;
+                self.show_about = false;
+                self.show_release_notes = true;
+            }
             StatusBarAction::ClearPin => {
                 self.pinned_target = None;
                 self.set_toast("Cleared pinned rhyme target");
@@ -1043,7 +1144,9 @@ impl eframe::App for SyllaRhymeApp {
         let popup_open = self.rhyme_popup.is_some()
             || self.context_menu.is_some()
             || self.reset_modal_profile.is_some()
-            || self.pending_confirm.is_some();
+            || self.pending_confirm.is_some()
+            || self.show_about
+            || self.show_release_notes;
 
         let editor_res = CentralPanel::default()
             .frame(Frame::new().fill(palette.canvas_bg))
@@ -1067,19 +1170,21 @@ impl eframe::App for SyllaRhymeApp {
 
         let _ = editor_res.editor_id;
         self.last_editor_rect = Some(editor_res.editor_rect);
-        if editor_res.text_changed {
-            self.is_dirty = true;
-            self.analysis_dirty = true;
-            self.last_caret_activity = ctx.input(|i| i.time);
-        }
-        if editor_res.caret_moved {
-            self.last_caret_activity = ctx.input(|i| i.time);
-        }
         if editor_res.caret_range.is_some() {
             self.last_caret = editor_res.caret_range;
         }
         if editor_res.caret_screen_rect.is_some() {
             self.last_caret_rect = editor_res.caret_screen_rect;
+        }
+        if editor_res.text_changed {
+            let caret = self.current_caret_char();
+            self.history.record_interactive(&self.text, caret);
+            self.is_dirty = !self.history.is_at_saved_state();
+            self.analysis_dirty = true;
+            self.last_caret_activity = ctx.input(|i| i.time);
+        }
+        if editor_res.caret_moved {
+            self.last_caret_activity = ctx.input(|i| i.time);
         }
 
         for action in editor_res.actions {
@@ -1177,17 +1282,26 @@ impl eframe::App for SyllaRhymeApp {
                     self.request_editor_focus = true;
                 }
                 ContextMenuAction::SuggestRhymesAtCaret => {
-                    let caret_char = self.current_caret_char();
-                    let caret_word = self.analysis.word_at_char(caret_char);
-                    let insert_mode = match caret_word {
-                        Some(cw) if cw != menu.word_idx => {
-                            let tok = &self.analysis.words[cw].token;
-                            InsertMode::ReplaceWord {
-                                char_start: tok.char_start,
-                                char_end: tok.char_end,
-                            }
+                    let insert_mode = if let Some((char_start, char_end)) =
+                        self.active_selection_bounds()
+                    {
+                        InsertMode::ReplaceWord {
+                            char_start,
+                            char_end,
                         }
-                        _ => InsertMode::InsertAtCaret { caret_char },
+                    } else {
+                        let caret_char = self.current_caret_char();
+                        let caret_word = self.analysis.word_at_char(caret_char);
+                        match caret_word {
+                            Some(cw) if cw != menu.word_idx => {
+                                let tok = &self.analysis.words[cw].token;
+                                InsertMode::ReplaceWord {
+                                    char_start: tok.char_start,
+                                    char_end: tok.char_end,
+                                }
+                            }
+                            _ => InsertMode::InsertAtCaret { caret_char },
+                        }
                     };
                     self.open_popup_for_word(
                         ctx,
@@ -1211,9 +1325,19 @@ impl eframe::App for SyllaRhymeApp {
             self.rhyme_popup = slot;
         }
 
-        // 7. Modals (unsaved changes + reset rhyme overrides).
+        // 7. Modals (unsaved changes, reset rhyme overrides, About, Release Notes).
         self.show_unsaved_dialog(ctx, &palette);
         self.show_reset_overrides_modal(ctx, &palette);
+        let about_was_open = self.show_about;
+        show_about_modal(ctx, &mut self.show_about, &palette);
+        if about_was_open && !self.show_about {
+            self.request_editor_focus = true;
+        }
+        let notes_was_open = self.show_release_notes;
+        show_release_notes_modal(ctx, &mut self.show_release_notes, &palette);
+        if notes_was_open && !self.show_release_notes {
+            self.request_editor_focus = true;
+        }
 
         // 8. On Linux (where `vsync: false` prevents Wayland hidden-workspace deadlocks),
         // pace active repaints to the display's native refresh rate so hover/scroll/selection
@@ -1390,5 +1514,22 @@ mod tests {
         let new_caret = apply_rhyme_insertion(&mut buf, "crown", InsertMode::InsertAtCaret { caret_char: caret });
         assert_eq!(buf, "I see the light crown");
         assert_eq!(new_caret, buf.chars().count());
+    }
+
+    #[test]
+    fn replaces_multi_word_selection_instead_of_appending() {
+        let mut buf = "I see the old slow road ahead".to_string();
+        let start = "I see ".chars().count();
+        let end = "I see the old slow road".chars().count();
+        let new_caret = apply_rhyme_insertion(
+            &mut buf,
+            "gold",
+            InsertMode::ReplaceWord {
+                char_start: start,
+                char_end: end,
+            },
+        );
+        assert_eq!(buf, "I see gold ahead");
+        assert_eq!(new_caret, start + "gold".len());
     }
 }

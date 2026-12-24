@@ -84,13 +84,56 @@ impl RhymeTail {
 
 /// Phonetic features extracted for a single word.
 #[derive(Debug, Clone)]
-struct PhoneticSignature {
+pub(crate) struct PhoneticSignature {
     /// Tail from the last primary-stressed (`1`) vowel (standard perfect rhyme).
     primary: Option<RhymeTail>,
     /// Tail from the last stressed (`1` or `2`) vowel — OR a final syllable carrying an
     /// unreduced full vowel/diphthong that CMUdict marked `0` in compounds (e.g. `rewind`
     /// `R IY1 W AY0 N D` -> `AY N D`).
     final_stressed: Option<RhymeTail>,
+}
+
+/// Pre-extracted feminine/polysyllabic entry from our common English vocabulary so
+/// multi-syllable words (`visually`, `musical`, `mixing`, `doesn't`, `orange`, `silver`)
+/// get rich, phonetically ranked near & slant suggestions beyond `phonetik`'s masculine index.
+#[derive(Debug, Clone)]
+pub(crate) struct FeminineVocabEntry {
+    pub word: String,
+    pub syllables: usize,
+    pub rank: u32,
+    pub sig: PhoneticSignature,
+}
+
+/// Build the lazy feminine/polysyllabic vocabulary index from our frequency-ordered common list.
+pub(crate) fn build_feminine_vocab(
+    engine: &Phonetik,
+    common_words: &CommonWordList,
+) -> Vec<FeminineVocabEntry> {
+    let mut entries = Vec::with_capacity(12_000);
+    for (rank, word) in common_words.top_common_words(25_000).iter().enumerate() {
+        if word.len() < 3 {
+            continue;
+        }
+        let Some(info) = engine.lookup(word) else {
+            continue;
+        };
+        if info.syllable_count < 2 {
+            continue;
+        }
+        let sig = extract_signature(&info.phonemes);
+        let is_fem = sig.primary.as_ref().is_some_and(|t| t.is_feminine)
+            || sig.final_stressed.as_ref().is_some_and(|t| t.is_feminine);
+        if !is_fem {
+            continue;
+        }
+        entries.push(FeminineVocabEntry {
+            word: word.clone(),
+            syllables: info.syllable_count.max(1),
+            rank: rank as u32,
+            sig,
+        });
+    }
+    entries
 }
 
 pub(crate) fn is_vowel_phoneme_pub(p: &str) -> bool {
@@ -555,26 +598,47 @@ fn is_feminine_assonance_rhyme(a: &PhoneticSignature, b: &PhoneticSignature) -> 
 
     // Same stressed vowel + identical final unstressed syllable (2+ phonemes, e.g.
     // `different` [IH F R AH N T] <-> `distant` [IH S T AH N T],
+    // `mixing` [IH K S IH NG] <-> `missing` [IH S IH NG] / `kicking` [IH K IH NG],
+    // `visually` [IH ZH W AH L IY] <-> `physically` [IH Z IH K AH L IY],
+    // `musical` [UW Z IH K AH L] <-> `beautiful` [UW T AH F AH L],
     // `poverty` [AA V ER T IY] <-> `equality` [AA L AH T IY]).
-    if ta.rest.len() >= 2 && tb.rest.len() >= 2 {
-        let tail_a = &ta.rest[ta.rest.len() - 2..];
-        let tail_b = &tb.rest[tb.rest.len() - 2..];
+    // Also strip an optional final alveolar stop `T`/`D` after `N` (`doesn't` [AH Z AH N T]
+    // <-> `sudden` [AH D AH N] / `button` [AH T AH N] / `husband` [AH Z B AH N D]).
+    fn strip_final_nt(rest: &[String]) -> &[String] {
+        let len = rest.len();
+        if len >= 3
+            && matches!(rest[len - 1].as_str(), "T" | "D")
+            && rest[len - 2] == "N"
+        {
+            &rest[..len - 1]
+        } else {
+            rest
+        }
+    }
+    let ra = strip_final_nt(&ta.rest);
+    let rb = strip_final_nt(&tb.rest);
+    if ra.len() >= 2 && rb.len() >= 2 {
+        let tail_a = &ra[ra.len() - 2..];
+        let tail_b = &rb[rb.len() - 2..];
         if tail_a == tail_b {
             return true;
         }
     }
 
-    // Slight trailing nasal/ing extension with exact medial coda (`forgetting` [EH T IH NG] vs `sweaty` [EH T IY]):
-    let last_vowel_a = ta.rest.iter().find(|p| is_vowel_base(p));
-    let last_vowel_b = tb.rest.iter().find(|p| is_vowel_base(p));
-    if let (Some(va), Some(vb)) = (last_vowel_a, last_vowel_b)
-        && vowels_are_close(va, vb)
-        && !ta.coda.is_empty()
+    // Slight trailing `-y` <-> `-ing` flap match with exact medial coda
+    // (`sweaty` [EH T IY] <-> `forgetting` [EH T IH NG]). Strictly gated so
+    // unrelated endings (`musical` [-AH L] vs `confusing` [-IH NG] or `doesn't` [-AH N T]
+    // vs `puzzle` [-AH L]) never leak in.
+    let is_iy_vs_ing = |x: &[String], y: &[String]| -> bool {
+        x.len() <= 3
+            && y.len() <= 3
+            && x.last().map(String::as_str) == Some("IY")
+            && y.len() >= 2
+            && y[y.len() - 2..] == ["IH", "NG"]
+    };
+    !ta.coda.is_empty()
         && ta.coda == tb.coda
-    {
-        return true;
-    }
-    false
+        && (is_iy_vs_ing(&ta.rest, &tb.rest) || is_iy_vs_ing(&tb.rest, &ta.rest))
 }
 
 /// Wrenched / unstressed-final `-IY0` end rhyme (e.g. line-end `diversity` / `me`,
@@ -1071,11 +1135,56 @@ fn vowels_are_close(v1: &str, v2: &str) -> bool {
     )
 }
 
+/// Count how many trailing phonemes two slices share identically from the end.
+fn shared_suffix_len(a: &[String], b: &[String]) -> usize {
+    a.iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// Detect rich multi-syllable feminine slant rhymes where stressed vowels differ:
+/// - Quality 0: Exact 3+ phoneme feminine tail (`doesn't` [AH Z AH N T] <-> `wasn't` / `isn't` /
+///   `pleasant` / `present`; `mixing` [IH K S IH NG] <-> `flexing` / `texting`).
+/// - Quality 1: Shared 3+ phoneme dactylic unstressed suffix containing at least 2 vowel phonemes
+///   (`musical` [... IH K AH L] <-> `physical` / `lyrical` / `magical` / `miracle`;
+///   `visually` [... W AH L IY] <-> `usually` / `actually` / `virtually` / `casually`).
+///
+/// Never matches short 2-syllable endings like `-ing` or `-y` across unrelated stressed vowels.
+fn rich_feminine_slant_quality(
+    target: &PhoneticSignature,
+    candidate: &PhoneticSignature,
+) -> Option<(u8, usize)> {
+    let (Some(ta), Some(tb)) = (&target.primary, &candidate.primary) else {
+        return None;
+    };
+    if !ta.is_feminine || !tb.is_feminine {
+        return None;
+    }
+    if ta.rest == tb.rest && ta.rest.len() >= 3 {
+        return Some((0, ta.rest.len()));
+    }
+    let shared = shared_suffix_len(&ta.rest, &tb.rest);
+    if shared >= 3 {
+        let suffix = &ta.rest[ta.rest.len() - shared..];
+        let vowel_count = suffix.iter().filter(|p| is_vowel_base(p)).count();
+        if vowel_count >= 2 {
+            return Some((1, shared));
+        }
+    }
+    None
+}
+
 /// Gate slant rhyme suggestions (same coda consonants, different vowel) so only
 /// genuinely plausible slant rhymes pass:
 /// - Either the stressed vowels are phonetically close (`been`/`seen`, `line`/`rain`), OR
-/// - Both share a substantial multi-consonant coda cluster (2+ consonants, e.g. `heart`/`hurt`, `fast`/`first`).
+/// - Both share a substantial multi-consonant coda cluster (2+ consonants, e.g. `heart`/`hurt`, `fast`/`first`), OR
+/// - Both form a rich multi-syllable feminine slant rhyme (`doesn't`/`wasn't`, `musical`/`lyrical`, `visually`/`usually`).
 fn is_good_slant_suggestion(target: &PhoneticSignature, candidate: &PhoneticSignature) -> bool {
+    if rich_feminine_slant_quality(target, candidate).is_some() {
+        return true;
+    }
     let pairs = [
         (&target.primary, &candidate.primary),
         (&target.final_stressed, &candidate.final_stressed),
@@ -1211,10 +1320,11 @@ pub fn estimate_custom_rhyme_kind(
 /// first. Applies strict phonetic filtering to both near and slant rhymes, and respects
 /// persistent user [`RhymeOverrides`] (boosts, demotions, per-word removals, global blocks).
 #[allow(clippy::too_many_arguments)]
-pub fn suggest_rhymes(
+pub(crate) fn suggest_rhymes(
     engine: &Phonetik,
     common_words: &CommonWordList,
     tail_bridges: &HashMap<String, String>,
+    feminine_vocab: &[FeminineVocabEntry],
     overrides: &RhymeOverrides,
     target_phonemes: Option<&[String]>,
     lookup_key: &str,
@@ -1316,7 +1426,9 @@ pub fn suggest_rhymes(
                         }
                     }
                     PhoneticFilter::StrongNear => {
-                        if !is_strong_slant_rhyme(tsig, &csig) {
+                        if !is_strong_slant_rhyme(tsig, &csig)
+                            && !is_feminine_assonance_rhyme(tsig, &csig)
+                        {
                             continue;
                         }
                     }
@@ -1482,6 +1594,100 @@ pub fn suggest_rhymes(
                     2,
                     rank,
                 ));
+            }
+        }
+
+        // 3b. Feminine & polysyllabic vocabulary scan: `phonetik`'s internal rhyme index is tuned
+        // mainly for masculine endings and returns 0–3 matches for multi-syllable words like
+        // `visually`, `musical`, `mixing`, `doesn't`, `orange`, `silver`, `purple`. Scan our
+        // frequency-ranked common feminine vocabulary directly to surface natural songwriting
+        // near rhymes (ranked by phonetic distance first!) and rich multisyllabic slant rhymes.
+        if let Some(tsig) = &target_sig
+            && tsig.primary.as_ref().is_some_and(|t| t.is_feminine)
+            && results.len() < limit
+        {
+            let target_tail = tsig.primary.as_ref().unwrap();
+            let target_syls = target_phonemes
+                .map(|ph| ph.iter().filter(|p| is_vowel_phoneme(p)).count().max(1))
+                .unwrap_or(2);
+
+            let mut fem_near: Vec<(&FeminineVocabEntry, u32)> = Vec::new();
+            let mut fem_slant: Vec<(&FeminineVocabEntry, u32)> = Vec::new();
+
+            for entry in feminine_vocab {
+                if seen.contains(&entry.word)
+                    || overrides.is_blocked(original_normalized, &entry.word)
+                {
+                    continue;
+                }
+                if is_strong_slant_rhyme(tsig, &entry.sig)
+                    || is_feminine_assonance_rhyme(tsig, &entry.sig)
+                {
+                    let dist = entry
+                        .sig
+                        .primary
+                        .as_ref()
+                        .map(|ct| slice_edit_distance(&target_tail.rest, &ct.rest).min(8) as u32)
+                        .unwrap_or(6);
+                    let syl_diff = entry.syllables.abs_diff(target_syls).min(4) as u32;
+                    let sort_key = dist * 200_000 + syl_diff * 40_000 + entry.rank;
+                    fem_near.push((entry, sort_key));
+                } else if let Some((qual, shared)) = rich_feminine_slant_quality(tsig, &entry.sig) {
+                    let syl_diff = entry.syllables.abs_diff(target_syls).min(4) as u32;
+                    let suffix_bonus = 10u32.saturating_sub(shared.min(10) as u32);
+                    let sort_key = (qual as u32) * 1_000_000
+                        + suffix_bonus * 100_000
+                        + syl_diff * 25_000
+                        + entry.rank;
+                    fem_slant.push((entry, sort_key));
+                }
+            }
+
+            fem_near.sort_by_key(|(_, k)| *k);
+            let remaining = limit.saturating_sub(results.len());
+            let near_cap = if fem_slant.is_empty() {
+                remaining.min(36)
+            } else {
+                // Leave room for high-quality feminine slant rhymes (`physical`/`magical` for
+                // `musical`, `usually`/`actually` for `visually`, `wasn't`/`pleasant` for `doesn't`).
+                (remaining * 2 / 3).max(12).min(remaining).min(36)
+            };
+            for (entry, sort_key) in fem_near.into_iter().take(near_cap) {
+                if seen.insert(entry.word.clone()) {
+                    let user_boost = overrides.boost_of(original_normalized, &entry.word);
+                    results.push((
+                        RhymeSuggestion {
+                            word: entry.word.clone(),
+                            syllables: entry.syllables,
+                            strength: RhymeStrength::Slant,
+                            kind_label: "near",
+                            user_boost,
+                        },
+                        1,
+                        50_000 + sort_key,
+                    ));
+                }
+            }
+
+            if results.len() < limit {
+                fem_slant.sort_by_key(|(_, k)| *k);
+                let slant_cap = (limit - results.len()).min(32);
+                for (entry, sort_key) in fem_slant.into_iter().take(slant_cap) {
+                    if seen.insert(entry.word.clone()) {
+                        let user_boost = overrides.boost_of(original_normalized, &entry.word);
+                        results.push((
+                            RhymeSuggestion {
+                                word: entry.word.clone(),
+                                syllables: entry.syllables,
+                                strength: RhymeStrength::Slant,
+                                kind_label: "slant",
+                                user_boost,
+                            },
+                            2,
+                            50_000 + sort_key,
+                        ));
+                    }
+                }
             }
         }
     }

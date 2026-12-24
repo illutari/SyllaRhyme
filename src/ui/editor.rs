@@ -101,13 +101,27 @@ pub fn show_editor(
         .ctx()
         .data(|d| d.get_temp::<bool>(gesture_id).unwrap_or(false));
 
+    // Native multi-click tracker so double-clicking a word (including contractions like `don't`
+    // and hyphenated words like `twenty-six`) and triple-clicking a line work 100% reliably
+    // immediately on MouseDown without micro-drags cancelling the selection.
+    let multi_click_id = Id::new("syllarhyme_multi_click_state");
+    let mut multi_click: MultiClickState = ui
+        .ctx()
+        .data(|d| d.get_temp::<MultiClickState>(multi_click_id).unwrap_or_default());
+
     let mut intercepted_right_click: Option<Pos2> = None;
     let mut intercepted_pin_click: Option<Pos2> = None;
+    let mut intercepted_multi_click: Option<(Pos2, u8)> = None;
     let mut pointer_caret_suppressed = false;
+    let mut multi_click_suppress = false;
+    let mut primary_still_down = false;
 
     if let Some(prev_rect) = last_editor_rect {
         let hit_zone = prev_rect.expand(12.0);
         ui.ctx().input_mut(|input| {
+            let now = input.time;
+            primary_still_down = input.pointer.primary_down();
+
             let holding_special = input.pointer.secondary_down()
                 || input.pointer.button_down(PointerButton::Middle)
                 || (input.modifiers.alt && input.pointer.primary_down());
@@ -126,47 +140,103 @@ pub fn show_editor(
                 pointer_caret_suppressed = true;
             }
 
+            if multi_click.anchor_selection.is_some() {
+                multi_click_suppress = true;
+            }
+
             input.events.retain(|ev| match ev {
                 Event::PointerButton {
                     pos,
                     button,
                     pressed,
                     modifiers,
-                } if hit_zone.contains(*pos) || special_gesture_active => match button {
-                    PointerButton::Secondary => {
-                        if *pressed && hit_zone.contains(*pos) {
-                            intercepted_right_click = Some(*pos);
-                            special_gesture_active = true;
-                        } else if !*pressed {
-                            special_gesture_active = false;
+                } if hit_zone.contains(*pos)
+                    || special_gesture_active
+                    || multi_click.anchor_selection.is_some() =>
+                {
+                    match button {
+                        PointerButton::Secondary => {
+                            if *pressed && hit_zone.contains(*pos) {
+                                intercepted_right_click = Some(*pos);
+                                special_gesture_active = true;
+                                multi_click.click_count = 0;
+                                multi_click.anchor_selection = None;
+                            } else if !*pressed {
+                                special_gesture_active = false;
+                            }
+                            pointer_caret_suppressed = true;
+                            false
                         }
-                        pointer_caret_suppressed = true;
-                        false
-                    }
-                    PointerButton::Middle if !popup_open => {
-                        if *pressed && hit_zone.contains(*pos) {
-                            intercepted_pin_click = Some(*pos);
-                            special_gesture_active = true;
-                        } else if !*pressed {
-                            special_gesture_active = false;
+                        PointerButton::Middle if !popup_open => {
+                            if *pressed && hit_zone.contains(*pos) {
+                                intercepted_pin_click = Some(*pos);
+                                special_gesture_active = true;
+                                multi_click.click_count = 0;
+                                multi_click.anchor_selection = None;
+                            } else if !*pressed {
+                                special_gesture_active = false;
+                            }
+                            pointer_caret_suppressed = true;
+                            false
                         }
-                        pointer_caret_suppressed = true;
-                        false
-                    }
-                    PointerButton::Primary
-                        if (modifiers.alt || special_gesture_active) && !popup_open =>
-                    {
-                        if *pressed && modifiers.alt && hit_zone.contains(*pos) {
-                            intercepted_pin_click = Some(*pos);
-                            special_gesture_active = true;
-                        } else if !*pressed {
-                            special_gesture_active = false;
+                        PointerButton::Primary
+                            if (modifiers.alt || special_gesture_active) && !popup_open =>
+                        {
+                            if *pressed && modifiers.alt && hit_zone.contains(*pos) {
+                                intercepted_pin_click = Some(*pos);
+                                special_gesture_active = true;
+                                multi_click.click_count = 0;
+                                multi_click.anchor_selection = None;
+                            } else if !*pressed {
+                                special_gesture_active = false;
+                            }
+                            pointer_caret_suppressed = true;
+                            false
                         }
-                        pointer_caret_suppressed = true;
-                        false
+                        PointerButton::Primary if !popup_open => {
+                            if *pressed
+                                && hit_zone.contains(*pos)
+                                && !modifiers.shift
+                                && !modifiers.ctrl
+                                && !modifiers.command
+                            {
+                                let within_window = (now - multi_click.last_time) <= 0.45
+                                    && pos.distance(multi_click.last_pos) <= 8.0;
+                                multi_click.click_count = if within_window {
+                                    if multi_click.click_count >= 3 {
+                                        1
+                                    } else {
+                                        multi_click.click_count + 1
+                                    }
+                                } else {
+                                    1
+                                };
+                                multi_click.last_time = now;
+                                multi_click.last_pos = *pos;
+
+                                if multi_click.click_count >= 2 {
+                                    intercepted_multi_click =
+                                        Some((*pos, multi_click.click_count));
+                                    multi_click_suppress = true;
+                                    return false;
+                                }
+                                multi_click.anchor_selection = None;
+                                true
+                            } else if !*pressed
+                                && (multi_click.anchor_selection.is_some()
+                                    || intercepted_multi_click.is_some())
+                            {
+                                // Swallow MouseUp of our native double/triple-click so TextEdit
+                                // doesn't collapse or overwrite the word/line selection.
+                                multi_click_suppress = true;
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        _ => true,
                     }
-                    _ => true,
-                },
+                }
                 _ => true,
             });
 
@@ -176,6 +246,7 @@ pub fn show_editor(
         });
     } else {
         special_gesture_active = false;
+        multi_click.anchor_selection = None;
     }
 
     ui.ctx()
@@ -281,7 +352,8 @@ pub fn show_editor(
                 // Wayland workspace!). We paint our own glyph-height caret below.
                 // Also disable pointer interactivity on TextEdit during Right/Alt/Middle clicks or
                 // while popups are open so TextEdit never moves the caret or flashes a selection.
-                let editor_interactive = !pointer_caret_suppressed && !popup_open;
+                let editor_interactive =
+                    !pointer_caret_suppressed && !multi_click_suppress && !popup_open;
                 let mut output = ui
                     .scope(|ui| {
                         ui.visuals_mut().text_cursor.stroke = Stroke::NONE;
@@ -306,8 +378,8 @@ pub fn show_editor(
                 editor_rect = output.response.rect;
                 laid_out_galley = Some(output.galley.clone());
 
-                if pointer_caret_suppressed && !popup_open {
-                    // Keep keyboard focus on the editor after an Alt+Click / Middle-Click pin.
+                if (pointer_caret_suppressed || multi_click_suppress) && !popup_open {
+                    // Keep keyboard focus on the editor after Alt/Middle pin or double/triple-click.
                     *request_focus = true;
                 }
                 if *request_focus && editor_interactive {
@@ -317,11 +389,82 @@ pub fn show_editor(
 
                 let mut state_modified = false;
 
-                // Apply any programmatically requested caret placement (e.g. after inserting a rhyme).
+                // Compute screen-space rects for every analyzed word from the laid-out Galley.
+                let word_rects = compute_word_rects(&output.galley, output.galley_pos, analysis);
+
+                // Apply any programmatically requested caret placement (e.g. after inserting a rhyme
+                // or undo/redo), native double/triple-click (+ drag) selection, or pointer-pin lock.
                 if let Some(target_range) = pending_caret.take() {
                     output.state.cursor.set_char_range(Some(target_range));
                     output.cursor_range = Some(target_range);
+                    multi_click.anchor_selection = None;
+                    multi_click.active_selection = None;
                     state_modified = true;
+                } else if let Some((click_pos, count)) = intercepted_multi_click {
+                    if let Some((start, end)) = select_bounds_for_multi_click(
+                        &output.galley,
+                        output.galley_pos,
+                        &word_rects,
+                        analysis,
+                        click_pos,
+                        count,
+                        false,
+                    ) {
+                        let sel = CCursorRange::two(CCursor::new(start), CCursor::new(end));
+                        output.state.cursor.set_char_range(Some(sel));
+                        output.cursor_range = Some(sel);
+                        state_modified = true;
+                        if primary_still_down {
+                            multi_click.anchor_selection = Some((start, end));
+                            multi_click.active_selection = Some(sel);
+                            multi_click.drag_granularity = count;
+                        } else {
+                            multi_click.anchor_selection = None;
+                            multi_click.active_selection = None;
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                } else if let Some(anchor) = multi_click.anchor_selection {
+                    let drag_pos = ui
+                        .ctx()
+                        .input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
+                    let extended = drag_pos
+                        .and_then(|pos| {
+                            select_bounds_for_multi_click(
+                                &output.galley,
+                                output.galley_pos,
+                                &word_rects,
+                                analysis,
+                                pos,
+                                multi_click.drag_granularity,
+                                true,
+                            )
+                        })
+                        .map(|cur| extend_multi_click_range(anchor, cur))
+                        .or(multi_click.active_selection)
+                        .unwrap_or_else(|| {
+                            CCursorRange::two(CCursor::new(anchor.0), CCursor::new(anchor.1))
+                        });
+
+                    output.state.cursor.set_char_range(Some(extended));
+                    output.cursor_range = Some(extended);
+                    multi_click.active_selection = Some(extended);
+                    state_modified = true;
+
+                    // Keep the dragged selection endpoint scrolled into view across long docs.
+                    if primary_still_down {
+                        let head_rect = compute_glyph_caret_rect(
+                            &output.galley,
+                            output.galley_pos,
+                            extended.primary,
+                            font_size,
+                        );
+                        ui.scroll_to_rect(head_rect.expand(12.0), None);
+                    } else {
+                        multi_click.anchor_selection = None;
+                        multi_click.active_selection = None;
+                        ui.ctx().request_repaint();
+                    }
                 } else if pointer_caret_suppressed
                     && let Some(saved) = last_caret
                 {
@@ -336,9 +479,6 @@ pub fn show_editor(
                 }
 
                 text_changed = output.response.changed();
-
-                // Compute screen-space rects for every analyzed word from the laid-out Galley.
-                let word_rects = compute_word_rects(&output.galley, output.galley_pos, analysis);
 
                 // Hit-test pointer against word rects.
                 let hovered_word_idx = pointer_pos.and_then(|pos| {
@@ -403,6 +543,24 @@ pub fn show_editor(
                     .and_then(|idx| analysis.words.get(idx))
                     .and_then(|w| w.rhyme_group);
 
+                // While actively holding a double/triple-click drag, TextEdit is temporarily
+                // non-interactive so it won't fight word/line selection, which suppresses
+                // TextEdit's built-in focus-gated selection fill. Paint the exact live selection
+                // immediately so the user sees every word/line highlight as they drag!
+                if multi_click_suppress
+                    && let Some(sel) = caret_range
+                    && sel.primary != sel.secondary
+                {
+                    paint_selection_range(
+                        &painter,
+                        &output.galley,
+                        output.galley_pos,
+                        sel,
+                        font_size,
+                        palette.selection_bg,
+                    );
+                }
+
                 paint_word_overlays(
                     &painter,
                     &word_rects,
@@ -445,6 +603,9 @@ pub fn show_editor(
 
             ui.add_space(64.0);
         });
+
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(multi_click_id, multi_click));
 
     // Render the VS Code / Kate style minimap + vertical scrollbar rail on the right edge,
     // synced bidirectionally with the editor ScrollArea.
@@ -556,6 +717,66 @@ fn paint_glyph_caret(
         ctx.request_repaint_after(std::time::Duration::from_secs_f64((on_time - phase).max(0.02)));
     } else {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64((period - phase).max(0.02)));
+    }
+}
+
+/// Paint a live translucent selection highlight across one or more Galley rows (matching
+/// exact glyph height rather than inflated inline-syllable line height).
+fn paint_selection_range(
+    painter: &egui::Painter,
+    galley: &Galley,
+    galley_pos: Pos2,
+    range: CCursorRange,
+    font_size: f32,
+    fill: Color32,
+) {
+    let [min_c, max_c] = range.sorted_cursors();
+    if min_c.index >= max_c.index {
+        return;
+    }
+    let total_chars = galley.text().chars().count();
+    let start_lc = galley.layout_from_cursor(CCursor::new(min_c.index.min(total_chars)));
+    let end_lc = galley.layout_from_cursor(CCursor::new(max_c.index.min(total_chars)));
+
+    for row_idx in start_lc.row..=end_lc.row {
+        let Some(placed_row) = galley.rows.get(row_idx) else {
+            continue;
+        };
+        let row_len = placed_row.glyphs.len();
+        let col_start = if row_idx == start_lc.row {
+            start_lc.column.min(row_len)
+        } else {
+            0
+        };
+        let col_end = if row_idx == end_lc.row {
+            end_lc.column.min(row_len)
+        } else {
+            row_len
+        };
+
+        let x0 = galley_pos.x + placed_row.pos.x + placed_row.x_offset(col_start);
+        let mut x1 = galley_pos.x + placed_row.pos.x + placed_row.x_offset(col_end);
+        if row_idx < end_lc.row && placed_row.ends_with_newline {
+            x1 = x1.max(x0 + font_size * 0.35);
+        }
+        if x1 <= x0 {
+            continue;
+        }
+
+        let (top_y, bottom_y) = if let Some(g) = placed_row.glyphs.first() {
+            let baseline_y = galley_pos.y + placed_row.pos.y + g.pos.y;
+            let top = baseline_y - g.font_ascent;
+            (top, top + g.font_height)
+        } else {
+            let top = galley_pos.y + placed_row.pos.y + 1.0;
+            (top, top + (font_size * 1.18).round())
+        };
+
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(x0, top_y), Pos2::new(x1, bottom_y)),
+            CornerRadius::same(2),
+            fill,
+        );
     }
 }
 
@@ -1056,4 +1277,146 @@ fn render_word_info_line(
 pub fn color_swatch(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 3.5, color);
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MultiClickState {
+    last_time: f64,
+    last_pos: Pos2,
+    click_count: u8,
+    drag_granularity: u8,
+    /// Original word or line char bounds `(start, end)` captured on the 2nd/3rd click press.
+    anchor_selection: Option<(usize, usize)>,
+    /// Most recent extended range while holding & dragging.
+    active_selection: Option<CCursorRange>,
+}
+
+/// Combine the initial double/triple-click anchor bounds `(a_start, a_end)` with the current
+/// dragged-to word/line bounds `(c_start, c_end)` directionally (just like VS Code & Kate):
+/// the anchor unit always stays fully selected while selection expands word-by-word or line-by-line
+/// forward or backward across lines.
+fn extend_multi_click_range(anchor: (usize, usize), current: (usize, usize)) -> CCursorRange {
+    let (a_start, a_end) = anchor;
+    let (c_start, c_end) = current;
+    if c_start < a_start {
+        // Dragging backward: keep anchor end fixed, move active head to start of dragged-to unit.
+        CCursorRange::two(CCursor::new(a_end), CCursor::new(c_start))
+    } else if c_end > a_end {
+        // Dragging forward: keep anchor start fixed, move active head to end of dragged-to unit.
+        CCursorRange::two(CCursor::new(a_start), CCursor::new(c_end))
+    } else {
+        CCursorRange::two(CCursor::new(a_start), CCursor::new(a_end))
+    }
+}
+
+/// Resolve the char bounds `(start, end)` for a native double-click (word) or triple-click (line).
+/// When `is_drag_extend` is true, newlines/blank lines still return a sensible boundary so
+/// dragging across blank lines or stanza breaks extends smoothly.
+fn select_bounds_for_multi_click(
+    galley: &Galley,
+    galley_pos: Pos2,
+    word_rects: &[WordSpanRect],
+    analysis: &DocumentAnalysis,
+    click_pos: Pos2,
+    click_count: u8,
+    is_drag_extend: bool,
+) -> Option<(usize, usize)> {
+    let text = galley.text();
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+
+    if click_count >= 3 {
+        let cursor = galley.cursor_from_pos(click_pos - galley_pos);
+        let cidx = cursor.index.min(chars.len());
+        if let Some(line) = analysis
+            .lines
+            .iter()
+            .find(|l| cidx >= l.span.char_start && cidx <= l.span.char_end)
+        {
+            return Some((line.span.char_start, line.span.char_end));
+        }
+        let mut start = cidx.min(chars.len().saturating_sub(1));
+        while start > 0 && chars[start - 1] != '\n' {
+            start -= 1;
+        }
+        let mut end = cidx;
+        while end < chars.len() && chars[end] != '\n' {
+            end += 1;
+        }
+        return Some((start, end));
+    }
+
+    // Double-click: prefer tokenized word hit-test so contractions (`don't`, `she's`),
+    // hyphenated words (`twenty-six`), and clicks near inline syllables select cleanly!
+    if let Some(widx) = hit_test_word(word_rects, click_pos)
+        && let Some(aw) = analysis.words.get(widx)
+    {
+        return Some((aw.token.char_start, aw.token.char_end));
+    }
+
+    // Fallback for text outside analyzed words (e.g. inside `[Verse 1]`, numbers, whitespace, or blank lines).
+    let cursor = galley.cursor_from_pos(click_pos - galley_pos);
+    let mut idx = cursor.index.min(chars.len().saturating_sub(1));
+    if !is_drag_extend && idx > 0 && chars[idx].is_whitespace() && !chars[idx - 1].is_whitespace() {
+        idx -= 1;
+    }
+
+    let is_word_ch = |c: char| c.is_alphanumeric() || c == '\'' || c == '\u{2019}' || c == '-';
+    if is_word_ch(chars[idx]) {
+        let mut start = idx;
+        while start > 0 && is_word_ch(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && is_word_ch(chars[end]) {
+            end += 1;
+        }
+        Some((start, end))
+    } else if chars[idx] == '\n' {
+        if is_drag_extend {
+            Some((idx, idx))
+        } else {
+            None
+        }
+    } else if chars[idx].is_whitespace() {
+        let mut start = idx;
+        while start > 0 && chars[start - 1].is_whitespace() && chars[start - 1] != '\n' {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && chars[end].is_whitespace() && chars[end] != '\n' {
+            end += 1;
+        }
+        Some((start, end))
+    } else {
+        Some((idx, idx + 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_click_drag_extends_forward_and_backward_preserving_anchor() {
+        // Anchor word spans chars 10..15 ("light")
+        let anchor = (10, 15);
+
+        // Dragging forward to word at 20..26 ("bright") selects 10..26.
+        let fwd = extend_multi_click_range(anchor, (20, 26));
+        assert_eq!(fwd.secondary.index, 10);
+        assert_eq!(fwd.primary.index, 26);
+
+        // Dragging backward to word at 0..4 ("soft") selects 15..0 (covering chars 0..15).
+        let bwd = extend_multi_click_range(anchor, (0, 4));
+        assert_eq!(bwd.secondary.index, 15);
+        assert_eq!(bwd.primary.index, 0);
+
+        // Returning pointer inside anchor restores exact anchor 10..15.
+        let same = extend_multi_click_range(anchor, (10, 15));
+        assert_eq!(same.secondary.index, 10);
+        assert_eq!(same.primary.index, 15);
+    }
 }

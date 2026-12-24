@@ -4,9 +4,9 @@ use phonetik::Phonetik;
 
 use super::overrides::RhymeOverrides;
 use super::rhymes::{
-    RhymeGroup, RhymeScope, RhymeStrength, RhymeSuggestion, consonant_class_pub,
-    is_stop_word_pub, is_vowel_phoneme_pub, is_weak_phrase_prefix_pub, slice_edit_distance_pub,
-    strip_stress_pub, suggest_rhymes,
+    FeminineVocabEntry, RhymeGroup, RhymeScope, RhymeStrength, RhymeSuggestion,
+    consonant_class_pub, is_stop_word_pub, is_vowel_phoneme_pub, is_weak_phrase_prefix_pub,
+    slice_edit_distance_pub, strip_stress_pub, suggest_rhymes,
 };
 use super::syllables::{ResolvedWord, resolve_word};
 use super::tokenizer::{LineSpan, WordToken, tokenize_document};
@@ -707,10 +707,11 @@ pub fn detect_phrase_and_mosaic_rhymes(
 
 /// Generate ranked single-word mosaic rhymes AND multi-word phrase rhymes for a user-selected phrase.
 #[allow(clippy::too_many_arguments)]
-pub fn suggest_phrase_rhymes(
+pub(crate) fn suggest_phrase_rhymes(
     engine: &Phonetik,
     common_words: &CommonWordList,
     tail_bridges: &HashMap<String, String>,
+    feminine_vocab: &[FeminineVocabEntry],
     mosaic_index: &MosaicIndex,
     overrides: &RhymeOverrides,
     phrase_raw: &str,
@@ -737,6 +738,7 @@ pub fn suggest_phrase_rhymes(
             engine,
             common_words,
             tail_bridges,
+            feminine_vocab,
             overrides,
             resolved[0].phonemes.as_deref(),
             &resolved[0].lookup_key,
@@ -813,6 +815,7 @@ pub fn suggest_phrase_rhymes(
         engine,
         common_words,
         tail_bridges,
+        feminine_vocab,
         overrides,
         last_res.phonemes.as_deref(),
         &last_res.lookup_key,
@@ -838,6 +841,7 @@ pub fn suggest_phrase_rhymes(
         engine,
         common_words,
         tail_bridges,
+        feminine_vocab,
         overrides,
         prev_res.phonemes.as_deref(),
         &prev_res.lookup_key,

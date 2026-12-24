@@ -9,6 +9,7 @@ use crate::phonetics::rhymes::RhymeStrength;
 use crate::phonetics::tokenizer::bracket_byte_ranges;
 use crate::phonetics::{AnalyzedWord, DocumentAnalysis};
 use crate::theme::Palette;
+use crate::ui::minimap::{MinimapInput, RIGHT_RAIL_WIDTH, show_minimap_and_scrollbar};
 
 /// Events emitted by the editor canvas for the app state to handle.
 #[derive(Debug, Clone)]
@@ -73,8 +74,21 @@ pub fn show_editor(
         WordSyllableMode::Hover | WordSyllableMode::Off => (font_size * 1.56).round(),
     };
 
-    // Centered Omawrite-style writing sheet with generous breathing room.
-    let available_width = ui.available_width();
+    // Centered Omawrite-style writing sheet with generous breathing room, leaving the right
+    // edge clear for the VS Code / Kate style minimap + vertical scrollbar rail.
+    let full_rect = ui.available_rect_before_wrap();
+    let show_rail = full_rect.width() >= 420.0;
+    let rail_width = if show_rail { RIGHT_RAIL_WIDTH } else { 0.0 };
+    let editor_region_rect = Rect::from_min_max(
+        full_rect.min,
+        Pos2::new((full_rect.max.x - rail_width).max(full_rect.min.x), full_rect.max.y),
+    );
+    let rail_rect = Rect::from_min_max(
+        Pos2::new(editor_region_rect.max.x, full_rect.min.y),
+        full_rect.max,
+    );
+
+    let available_width = editor_region_rect.width();
     let max_sheet_width = 860.0_f32;
     let side_margin = ((available_width - max_sheet_width) * 0.5).max(20.0);
     let gutter_width = if config.show_line_syllables { 46.0 } else { 0.0 };
@@ -171,14 +185,31 @@ pub fn show_editor(
         .ctx()
         .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
 
-    ScrollArea::vertical()
+    let top_padding = 28.0_f32;
+    let mut laid_out_galley: Option<std::sync::Arc<Galley>> = None;
+    let mut laid_out_editor_width = 160.0_f32;
+
+    let mut editor_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(editor_region_rect)
+            .layout(egui::Layout::top_down(Align::Min)),
+    );
+    editor_ui.set_clip_rect(editor_region_rect);
+
+    let scroll_out = ScrollArea::vertical()
+        .id_salt("syllarhyme_editor_scroll")
         .auto_shrink([false, false])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(ui, |ui| {
-            ui.add_space(28.0);
+        .scroll_bar_visibility(if show_rail {
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        } else {
+            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+        })
+        .show(&mut editor_ui, |ui| {
+            ui.add_space(top_padding);
 
             let content_width = (ui.available_width() - side_margin * 2.0).max(220.0);
             let editor_width = (content_width - gutter_width - gutter_gap).max(160.0);
+            laid_out_editor_width = editor_width;
 
             ui.horizontal_top(|ui| {
                 ui.add_space(side_margin);
@@ -273,6 +304,7 @@ pub fn show_editor(
                     .inner;
 
                 editor_rect = output.response.rect;
+                laid_out_galley = Some(output.galley.clone());
 
                 if pointer_caret_suppressed && !popup_open {
                     // Keep keyboard focus on the editor after an Alt+Click / Middle-Click pin.
@@ -413,6 +445,37 @@ pub fn show_editor(
 
             ui.add_space(64.0);
         });
+
+    // Render the VS Code / Kate style minimap + vertical scrollbar rail on the right edge,
+    // synced bidirectionally with the editor ScrollArea.
+    if show_rail
+        && let Some(galley) = laid_out_galley.as_deref()
+    {
+        let mut rail_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rail_rect)
+                .layout(egui::Layout::top_down(Align::Min)),
+        );
+        let minimap_input = MinimapInput {
+            galley,
+            analysis,
+            palette,
+            editor_width: laid_out_editor_width,
+            line_height,
+            top_padding,
+            content_height: scroll_out.content_size.y,
+            viewport_height: scroll_out.inner_rect.height(),
+            scroll_y: scroll_out.state.offset.y,
+            caret_char: caret_range.map(|cr| cr.primary.index),
+            popup_open,
+        };
+        if let Some(new_scroll_y) = show_minimap_and_scrollbar(&mut rail_ui, rail_rect, &minimap_input) {
+            let mut state = scroll_out.state;
+            state.offset.y = new_scroll_y;
+            state.store(ui.ctx(), scroll_out.id);
+            ui.ctx().request_repaint();
+        }
+    }
 
     let caret_moved = caret_range != last_caret;
 

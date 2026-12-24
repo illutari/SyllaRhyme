@@ -119,5 +119,8 @@ Is there a point to having the "Phrase + Mosaic" 22k profile, or is that just le
 Then for the right click popup option, we need to change the keybind text for "Pin as target (Ctrl+Space)" to it lists Alt+Click instead (because Ctrl+Space prompts the rhyme suggestions, it doesn't pin a target).
 
 
+Alright, now time for a UI change: I want to change the scrollbar so it matches the feature as shown in Visual Studio Code and the Kate editor. It should have the normal scrollbar, but to the left of that there should be very small version of the text from the editor that the user can use to click and select, or drag, or scroll on that section to quickly move the scrollbar (outside of just the normal scrollbar visual). Can we setup this same functionality with our app? See the .png screenshot in our base SyllaRhyme project directory.
+
+
 ===
 

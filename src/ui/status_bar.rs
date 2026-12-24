@@ -2,8 +2,9 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Stroke, TopBottomPanel, Vec2,
 };
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, RhymeProfile};
 use crate::phonetics::DocumentAnalysis;
+use crate::phonetics::overrides::ImportMode;
 use crate::phonetics::rhymes::RhymeScope;
 use crate::theme::Palette;
 use crate::ui::editor::color_swatch;
@@ -15,8 +16,17 @@ pub enum StatusBarAction {
     OpenFile,
     SaveFile,
     SaveFileAs,
+    Undo,
+    Redo,
     LoadExample,
+    OpenAbout,
+    OpenReleaseNotes,
     ClearPin,
+    SetProfile(RhymeProfile),
+    ExportOverrides,
+    ImportOverrides(ImportMode),
+    RestoreBackup,
+    OpenResetOverridesModal,
     ConfigChanged,
 }
 
@@ -25,6 +35,9 @@ pub fn show_status_bar(
     ctx: &egui::Context,
     file_label: &str,
     is_dirty: bool,
+    can_undo: bool,
+    can_redo: bool,
+    has_override_backup: bool,
     pinned_word: Option<&str>,
     status_toast: Option<&str>,
     analysis: &DocumentAnalysis,
@@ -55,7 +68,7 @@ pub fn show_status_bar(
                         .size(12.0)
                         .color(palette.text_primary),
                     |ui| {
-                        ui.set_min_width(185.0);
+                        ui.set_min_width(210.0);
                         if ui.button("New                 Ctrl+N").clicked() {
                             action = StatusBarAction::NewFile;
                             ui.close();
@@ -73,8 +86,126 @@ pub fn show_status_bar(
                             ui.close();
                         }
                         ui.separator();
+                        if ui
+                            .add_enabled(can_undo, egui::Button::new("Undo                Ctrl+Z"))
+                            .clicked()
+                        {
+                            action = StatusBarAction::Undo;
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(can_redo, egui::Button::new("Redo                Ctrl+Y"))
+                            .clicked()
+                        {
+                            action = StatusBarAction::Redo;
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Load Example Poem").clicked() {
                             action = StatusBarAction::LoadExample;
+                            ui.close();
+                        }
+                    },
+                );
+
+                // Rhyme Engine & Overrides menu (profiles + JSON import/export + backup/reset).
+                ui.menu_button(
+                    egui::RichText::new(format!("Engine: {}", config.rhyme_profile.short_label()))
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    |ui| {
+                        ui.set_min_width(250.0);
+                        ui.label(
+                            egui::RichText::new("Rhyme Profile")
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        );
+                        for profile in RhymeProfile::ALL {
+                            let selected = config.rhyme_profile == profile;
+                            let resp = ui
+                                .selectable_label(selected, profile.label())
+                                .on_hover_text(profile.description());
+                            if resp.clicked() && !selected {
+                                action = StatusBarAction::SetProfile(profile);
+                                ui.close();
+                            }
+                        }
+
+                        ui.separator();
+                        if ui
+                            .checkbox(
+                                &mut config.expanded_dictionary,
+                                "Expanded Dictionary (173K)",
+                            )
+                            .on_hover_text(
+                                "Append rarer verified English words below common rhyme suggestions (applies to both profiles)",
+                            )
+                            .changed()
+                        {
+                            action = StatusBarAction::ConfigChanged;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut config.highlight_same_word_rhymes,
+                                "Highlight Same-Word Rhymes",
+                            )
+                            .on_hover_text(
+                                "Count repeated identical words as rhyming in the editor (never suggested in popups)",
+                            )
+                            .changed()
+                        {
+                            action = StatusBarAction::ConfigChanged;
+                        }
+
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Custom Rhyme Overrides (JSON)")
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        );
+                        if ui.button("Export Overrides...").clicked() {
+                            action = StatusBarAction::ExportOverrides;
+                            ui.close();
+                        }
+                        if ui.button("Import Overrides (Merge)...").clicked() {
+                            action = StatusBarAction::ImportOverrides(ImportMode::Merge);
+                            ui.close();
+                        }
+                        if ui.button("Import Overrides (Replace)...").clicked() {
+                            action = StatusBarAction::ImportOverrides(ImportMode::Replace);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                has_override_backup,
+                                egui::Button::new("Restore Last Backup"),
+                            )
+                            .clicked()
+                        {
+                            action = StatusBarAction::RestoreBackup;
+                            ui.close();
+                        }
+                        if ui.button("Reset to Default...").clicked() {
+                            action = StatusBarAction::OpenResetOverridesModal;
+                            ui.close();
+                        }
+                    },
+                );
+
+                // Help / Info menu (Release Notes + About SyllaRhyme).
+                ui.menu_button(
+                    egui::RichText::new("Help")
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    |ui| {
+                        ui.set_min_width(180.0);
+                        if ui.button("Release Notes").clicked() {
+                            action = StatusBarAction::OpenReleaseNotes;
+                            ui.close();
+                        }
+                        if ui.button("About SyllaRhyme").clicked() {
+                            action = StatusBarAction::OpenAbout;
                             ui.close();
                         }
                     },
@@ -130,7 +261,6 @@ pub fn show_status_bar(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Fixed-width summary count slot so editing text never nudges toggle buttons.
                     let non_blank_lines = analysis
                         .lines
                         .iter()
@@ -153,7 +283,6 @@ pub fn show_status_bar(
 
                     ui.separator();
 
-                    // Theme cycle button (fixed width).
                     if fixed_pill_button(
                         ui,
                         &format!("Theme: {}", config.theme.label()),
@@ -169,7 +298,6 @@ pub fn show_status_bar(
                         action = StatusBarAction::ConfigChanged;
                     }
 
-                    // Slant toggle always occupies its fixed slot (dimmed when Rhymes is Off).
                     let rhymes_on = config.rhyme_scope != RhymeScope::Off;
                     if fixed_pill_button(
                         ui,
@@ -186,7 +314,6 @@ pub fn show_status_bar(
                         action = StatusBarAction::ConfigChanged;
                     }
 
-                    // Rhyme scope toggle (fixed width accommodates "Rhymes: Stanza").
                     if fixed_pill_button(
                         ui,
                         &format!("Rhymes: {}", config.rhyme_scope.label()),
@@ -202,7 +329,6 @@ pub fn show_status_bar(
                         action = StatusBarAction::ConfigChanged;
                     }
 
-                    // Word syllable mode toggle (fixed width accommodates "Words: Inline").
                     if fixed_pill_button(
                         ui,
                         &format!("Words: {}", config.word_syllable_mode.label()),
@@ -218,7 +344,6 @@ pub fn show_status_bar(
                         action = StatusBarAction::ConfigChanged;
                     }
 
-                    // Line syllable gutter toggle (fixed width).
                     if fixed_pill_button(
                         ui,
                         "Lines",

@@ -1,6 +1,25 @@
+use std::io::Read;
+
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};
+use flate2::read::GzDecoder;
 
 use crate::config::ThemeMode;
+
+const APP_ICON_RGBA_GZ: &[u8] = include_bytes!("../assets/icons/syllarhyme_128_rgba.gz");
+pub const APP_ICON_SIZE: u32 = 128;
+
+/// Decode the embedded 128×128 RGBA SyllaRhyme app icon (for OS window icon and About modal).
+pub fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let expected = (APP_ICON_SIZE as usize) * (APP_ICON_SIZE as usize) * 4;
+    let mut decoder = GzDecoder::new(APP_ICON_RGBA_GZ);
+    let mut rgba = Vec::with_capacity(expected);
+    decoder.read_to_end(&mut rgba).ok()?;
+    if rgba.len() == expected {
+        Some((rgba, APP_ICON_SIZE, APP_ICON_SIZE))
+    } else {
+        None
+    }
+}
 
 /// Calm, Omawrite-inspired color palette for SyllaRhyme.
 #[derive(Debug, Clone, Copy)]
@@ -99,8 +118,13 @@ impl Palette {
     }
 }
 
-/// Apply the selected theme to `egui::Context` and return the matching [`Palette`].
-pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
+/// Resolve the active [`Palette`] for `mode`, and only push `egui::Visuals` to `ctx`
+/// when the effective dark/light state has changed (avoiding per-frame style churn).
+pub fn apply_theme(
+    ctx: &egui::Context,
+    mode: ThemeMode,
+    applied_dark: &mut Option<bool>,
+) -> Palette {
     let use_dark = match mode {
         ThemeMode::Dark => true,
         ThemeMode::Light => false,
@@ -113,26 +137,47 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
         Palette::light()
     };
 
-    let mut visuals = if use_dark {
-        Visuals::dark()
-    } else {
-        Visuals::light()
-    };
+    if *applied_dark != Some(use_dark) {
+        let mut visuals = if use_dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        };
 
-    visuals.panel_fill = palette.canvas_bg;
-    visuals.window_fill = palette.popup_bg;
-    visuals.extreme_bg_color = palette.canvas_bg;
-    visuals.faint_bg_color = palette.bar_bg;
-    visuals.override_text_color = Some(palette.text_primary);
-    visuals.selection.bg_fill = palette.selection_bg;
-    visuals.selection.stroke = Stroke::new(1.5_f32, palette.accent);
-    visuals.window_corner_radius = CornerRadius::same(8);
-    visuals.window_stroke = Stroke::new(1.0_f32, palette.hairline);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.hairline);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
-    visuals.widgets.active.corner_radius = CornerRadius::same(5);
+        visuals.panel_fill = palette.canvas_bg;
+        visuals.window_fill = palette.popup_bg;
+        visuals.extreme_bg_color = palette.canvas_bg;
+        visuals.faint_bg_color = palette.bar_bg;
+        visuals.override_text_color = Some(palette.text_primary);
+        visuals.selection.bg_fill = palette.selection_bg;
+        visuals.selection.stroke = Stroke::new(1.5_f32, palette.accent);
+        visuals.window_corner_radius = CornerRadius::same(8);
+        visuals.window_stroke = Stroke::new(1.0_f32, palette.hairline);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.hairline);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
+        visuals.widgets.active.corner_radius = CornerRadius::same(5);
 
-    ctx.set_visuals(visuals);
+        ctx.set_visuals(visuals);
+        *applied_dark = Some(use_dark);
+    }
+
     palette
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_with_transparent_corners() {
+        let (rgba, w, h) = load_app_icon_rgba().expect("embedded icon should decode");
+        assert_eq!(w, APP_ICON_SIZE);
+        assert_eq!(h, APP_ICON_SIZE);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        // Top-left corner pixel is transparent, center pixel is opaque.
+        assert_eq!(rgba[3], 0);
+        let center_alpha = rgba[((h / 2) * w + (w / 2)) as usize * 4 + 3];
+        assert_eq!(center_alpha, 255);
+    }
 }

@@ -89,6 +89,37 @@ pub fn resolve_word(engine: &Phonetik, normalized: &str) -> ResolvedWord {
         }
     }
 
+    // Productive English prefixes (e.g. "reload", "retold", "unseen", "outlast", "overthink")
+    // that CMUdict occasionally omits: resolve the stem and prepend prefix phonemes + syllables.
+    const PREFIXES: &[(&str, usize, &[&str])] = &[
+        ("over", 2, &["OW1", "V", "ER0"]),
+        ("under", 2, &["AH1", "N", "D", "ER0"]),
+        ("out", 1, &["AW1", "T"]),
+        ("pre", 1, &["P", "R", "IY0"]),
+        ("dis", 1, &["D", "IH0", "S"]),
+        ("mis", 1, &["M", "IH0", "S"]),
+        ("non", 1, &["N", "AA0", "N"]),
+        ("re", 1, &["R", "IY0"]),
+        ("un", 1, &["AH0", "N"]),
+    ];
+    for &(prefix, pre_syls, pre_phones) in PREFIXES {
+        if let Some(stem) = normalized.strip_prefix(prefix)
+            && stem.len() >= 3
+            && let Some(info) = engine.lookup(stem)
+        {
+            let mut phonemes: Vec<String> = pre_phones.iter().map(|s| (*s).to_string()).collect();
+            phonemes.extend(info.phonemes);
+            return ResolvedWord {
+                syllables: pre_syls + info.syllable_count.max(1),
+                estimated: false,
+                phonemes: Some(phonemes),
+                stress_display: None,
+                // Use the resolved stem as `lookup_key` so `phonetik` rhyme queries work too!
+                lookup_key: stem.to_string(),
+            };
+        }
+    }
+
     // Fallback: English heuristic syllable estimator.
     ResolvedWord {
         syllables: count_syllables_heuristic(normalized),

@@ -66,6 +66,8 @@ pub struct SyllaRhymeApp {
     context_menu: Option<WordContextMenu>,
 
     pending_confirm: Option<PendingAction>,
+    unsaved_dialog_focus: usize,
+    unsaved_dialog_opened_this_frame: bool,
     reset_modal_profile: Option<RhymeProfile>,
     allow_close: bool,
     status_toast: Option<(String, Instant)>,
@@ -138,6 +140,8 @@ impl SyllaRhymeApp {
             rhyme_popup: None,
             context_menu: None,
             pending_confirm: None,
+            unsaved_dialog_focus: 0,
+            unsaved_dialog_opened_this_frame: false,
             reset_modal_profile: None,
             allow_close: false,
             status_toast,
@@ -252,7 +256,7 @@ impl SyllaRhymeApp {
             &target_word,
             &self.overrides,
             self.config.include_slant_rhymes,
-            self.config.rhyme_profile,
+            self.config.expanded_dictionary,
             120,
         );
         let anchor_pos = fallback_anchor(ctx, self.last_caret_rect);
@@ -293,7 +297,7 @@ impl SyllaRhymeApp {
             &phrase,
             &self.overrides,
             self.config.include_slant_rhymes,
-            self.config.rhyme_profile,
+            self.config.expanded_dictionary,
             80,
         );
         let anchor_pos = fallback_anchor(ctx, self.last_caret_rect);
@@ -322,7 +326,7 @@ impl SyllaRhymeApp {
                 &p.target_word,
                 &self.overrides,
                 self.config.include_slant_rhymes,
-                self.config.rhyme_profile,
+                self.config.expanded_dictionary,
                 80,
             );
             p.all_suggestions = refreshed;
@@ -331,7 +335,7 @@ impl SyllaRhymeApp {
                 &p.target_word,
                 &self.overrides,
                 self.config.include_slant_rhymes,
-                self.config.rhyme_profile,
+                self.config.expanded_dictionary,
                 120,
             );
             p.all_suggestions = refreshed;
@@ -593,9 +597,17 @@ impl SyllaRhymeApp {
         }
     }
 
+    fn open_unsaved_confirm(&mut self, action: PendingAction) {
+        self.rhyme_popup = None;
+        self.context_menu = None;
+        self.pending_confirm = Some(action);
+        self.unsaved_dialog_focus = 0; // Default focus to "Save"
+        self.unsaved_dialog_opened_this_frame = true;
+    }
+
     fn request_action(&mut self, action: PendingAction) {
         if self.is_dirty {
-            self.pending_confirm = Some(action);
+            self.open_unsaved_confirm(action);
         } else {
             self.execute_action(action);
         }
@@ -845,7 +857,36 @@ impl SyllaRhymeApp {
             return;
         };
 
-        let mut close_modal = false;
+        let mut activate_focused = false;
+        let mut cancel_pressed = false;
+        if !self.unsaved_dialog_opened_this_frame {
+            ctx.input_mut(|input| {
+                if input.consume_key(Modifiers::NONE, Key::Escape) {
+                    cancel_pressed = true;
+                } else if input.consume_key(Modifiers::SHIFT, Key::Tab)
+                    || input.consume_key(Modifiers::NONE, Key::ArrowLeft)
+                {
+                    self.unsaved_dialog_focus = (self.unsaved_dialog_focus + 2) % 3;
+                } else if input.consume_key(Modifiers::NONE, Key::Tab)
+                    || input.consume_key(Modifiers::NONE, Key::ArrowRight)
+                {
+                    self.unsaved_dialog_focus = (self.unsaved_dialog_focus + 1) % 3;
+                } else if input.consume_key(Modifiers::NONE, Key::Enter)
+                    || input.consume_key(Modifiers::NONE, Key::Space)
+                {
+                    activate_focused = true;
+                }
+            });
+        }
+        self.unsaved_dialog_opened_this_frame = false;
+
+        let mut close_modal = cancel_pressed;
+        let mut trigger_idx: Option<usize> = if activate_focused {
+            Some(self.unsaved_dialog_focus)
+        } else {
+            None
+        };
+
         Window::new("Unsaved Changes")
             .collapsible(false)
             .resizable(false)
@@ -864,24 +905,52 @@ impl SyllaRhymeApp {
                 ));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked()
-                        && self.save_file(false) {
-                            close_modal = true;
-                            self.execute_action(pending);
+                    let labels = ["Save", "Discard", "Cancel"];
+                    for (idx, label) in labels.iter().enumerate() {
+                        let is_focused = self.unsaved_dialog_focus == idx;
+                        let mut btn = egui::Button::new(*label)
+                            .min_size(egui::Vec2::new(72.0, 26.0))
+                            .corner_radius(CornerRadius::same(5));
+                        if is_focused {
+                            btn = btn
+                                .fill(palette.popup_selected_bg)
+                                .stroke(Stroke::new(1.5_f32, palette.accent));
                         }
-                    if ui.button("Discard").clicked() {
-                        close_modal = true;
-                        self.is_dirty = false;
-                        self.execute_action(pending);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close_modal = true;
+                        let resp = ui.add(btn);
+                        if is_focused {
+                            resp.request_focus();
+                        }
+                        if resp.clicked() {
+                            self.unsaved_dialog_focus = idx;
+                            trigger_idx = Some(idx);
+                        }
                     }
                 });
             });
 
+        match trigger_idx {
+            Some(0) => {
+                if self.save_file(false) {
+                    close_modal = true;
+                    self.execute_action(pending);
+                }
+            }
+            Some(1) => {
+                close_modal = true;
+                self.is_dirty = false;
+                self.execute_action(pending);
+            }
+            Some(2) => {
+                close_modal = true;
+            }
+            _ => {}
+        }
+
         if close_modal {
             self.pending_confirm = None;
+            if !self.allow_close {
+                self.request_editor_focus = true;
+            }
         }
     }
 }
@@ -891,7 +960,9 @@ impl eframe::App for SyllaRhymeApp {
         // Intercept window close button if there are unsaved changes.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.is_dirty {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.pending_confirm = Some(PendingAction::CloseApp);
+            if self.pending_confirm != Some(PendingAction::CloseApp) {
+                self.open_unsaved_confirm(PendingAction::CloseApp);
+            }
         }
         if self.allow_close {
             ctx.send_viewport_cmd(ViewportCommand::Close);

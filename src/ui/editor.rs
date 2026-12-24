@@ -693,25 +693,15 @@ fn paint_word_overlays(
                 );
             }
             let underline_y = baseline_y + 3.5;
-            match span.strength {
-                RhymeStrength::Perfect => {
-                    painter.line_segment(
-                        [Pos2::new(x0, underline_y), Pos2::new(x1, underline_y)],
-                        Stroke::new(2.1_f32, color),
-                    );
-                }
-                RhymeStrength::Slant => {
-                    draw_dashed_line(
-                        painter,
-                        x0,
-                        x1,
-                        underline_y,
-                        4.5,
-                        3.0,
-                        Stroke::new(1.9_f32, color.gamma_multiply(0.88)),
-                    );
-                }
-            }
+            paint_rhyme_underline(
+                painter,
+                x0,
+                x1,
+                underline_y,
+                color,
+                span.color_index,
+                span.strength,
+            );
         }
     }
 
@@ -759,27 +749,15 @@ fn paint_word_overlays(
             {
                 let color = palette.rhyme_color(group.color_index);
                 let underline_y = seg.baseline_y + 3.5;
-                let x0 = seg.rect.min.x;
-                let x1 = seg.rect.max.x;
-                match strength {
-                    RhymeStrength::Perfect => {
-                        painter.line_segment(
-                            [Pos2::new(x0, underline_y), Pos2::new(x1, underline_y)],
-                            Stroke::new(2.0_f32, color),
-                        );
-                    }
-                    RhymeStrength::Slant => {
-                        draw_dashed_line(
-                            painter,
-                            x0,
-                            x1,
-                            underline_y,
-                            4.5,
-                            3.0,
-                            Stroke::new(1.8_f32, color.gamma_multiply(0.88)),
-                        );
-                    }
-                }
+                paint_rhyme_underline(
+                    painter,
+                    seg.rect.min.x,
+                    seg.rect.max.x,
+                    underline_y,
+                    color,
+                    group.color_index,
+                    strength,
+                );
             }
         }
 
@@ -803,6 +781,69 @@ fn paint_word_overlays(
     }
 }
 
+/// Paint a distinct rhyme underline combining color AND pattern so adjacent rhyme families
+/// stay visually distinguishable even in dense verses:
+/// - **Perfect rhymes** (continuous strokes): Solid, Double, Wave/Squiggle (`color_index % 3`)
+/// - **Slant / near rhymes** (broken strokes): Dashed, Dotted, Dash-Dot (`color_index % 3`)
+fn paint_rhyme_underline(
+    painter: &egui::Painter,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    color: Color32,
+    color_index: usize,
+    strength: RhymeStrength,
+) {
+    let pattern = color_index % 3;
+    match (strength, pattern) {
+        // Continuous patterns -> Perfect rhymes
+        (RhymeStrength::Perfect, 0) => {
+            // Solid line
+            painter.line_segment(
+                [Pos2::new(x_start, y), Pos2::new(x_end, y)],
+                Stroke::new(2.0_f32, color),
+            );
+        }
+        (RhymeStrength::Perfect, 1) => {
+            // Double parallel line
+            let stroke = Stroke::new(1.05_f32, color);
+            painter.line_segment(
+                [Pos2::new(x_start, y - 1.0), Pos2::new(x_end, y - 1.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(x_start, y + 1.3), Pos2::new(x_end, y + 1.3)],
+                stroke,
+            );
+        }
+        (RhymeStrength::Perfect, _) => {
+            // Smooth wave / squiggle
+            draw_wave_line(painter, x_start, x_end, y, 7.0, 1.15, Stroke::new(1.6_f32, color));
+        }
+        // Broken patterns -> Slant / Near rhymes
+        (RhymeStrength::Slant, 0) => {
+            // Dashed
+            draw_dashed_line(
+                painter,
+                x_start,
+                x_end,
+                y,
+                4.8,
+                3.0,
+                Stroke::new(1.8_f32, color.gamma_multiply(0.9)),
+            );
+        }
+        (RhymeStrength::Slant, 1) => {
+            // Dotted
+            draw_dotted_line(painter, x_start, x_end, y, 4.2, 1.15, color.gamma_multiply(0.92));
+        }
+        (RhymeStrength::Slant, _) => {
+            // Dash-Dot
+            draw_dash_dot_line(painter, x_start, x_end, y, color.gamma_multiply(0.9));
+        }
+    }
+}
+
 fn draw_dashed_line(
     painter: &egui::Painter,
     x_start: f32,
@@ -818,6 +859,67 @@ fn draw_dashed_line(
         painter.line_segment([Pos2::new(x, y), Pos2::new(next_x, y)], stroke);
         x += dash_len + gap_len;
     }
+}
+
+fn draw_dotted_line(
+    painter: &egui::Painter,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    spacing: f32,
+    radius: f32,
+    color: Color32,
+) {
+    let mut x = x_start + radius;
+    while x <= x_end - radius * 0.5 {
+        painter.circle_filled(Pos2::new(x, y), radius, color);
+        x += spacing;
+    }
+}
+
+fn draw_dash_dot_line(
+    painter: &egui::Painter,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    color: Color32,
+) {
+    let stroke = Stroke::new(1.7_f32, color);
+    let mut x = x_start;
+    while x < x_end {
+        let dash_end = (x + 5.2).min(x_end);
+        painter.line_segment([Pos2::new(x, y), Pos2::new(dash_end, y)], stroke);
+        let dot_x = dash_end + 3.0;
+        if dot_x <= x_end - 0.8 {
+            painter.circle_filled(Pos2::new(dot_x, y), 1.1, color);
+        }
+        x = dot_x + 3.0;
+    }
+}
+
+fn draw_wave_line(
+    painter: &egui::Painter,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    wavelength: f32,
+    amplitude: f32,
+    stroke: Stroke,
+) {
+    let width = x_end - x_start;
+    if width <= 2.0 {
+        painter.line_segment([Pos2::new(x_start, y), Pos2::new(x_end, y)], stroke);
+        return;
+    }
+    let step = 1.75_f32;
+    let steps = (width / step).ceil() as usize;
+    let mut points = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let dx = (i as f32 * step).min(width);
+        let angle = (dx / wavelength) * std::f32::consts::TAU;
+        points.push(Pos2::new(x_start + dx, y + angle.sin() * amplitude));
+    }
+    painter.add(egui::Shape::line(points, stroke));
 }
 
 fn show_word_tooltip(

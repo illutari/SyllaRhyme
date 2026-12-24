@@ -91,9 +91,32 @@ I have added it (and a few of my own songs) under `TestLyrics` folder -- let's m
 
 
 
+A couple things we need to work through:
+
+First, I think we need to come up with some other line patterns to help differentiate the rhyming more than the current dashes and solid lines we have. Do we need to try dots or a squiggle as well to help when there are many rhymes in the editor?
+
+Second, I think we need to run back through our songs to ensure that the different rhyme profiles are working as expected. Take "The Perfect Woman" song for example. "Don't know" seems to register in the pre-chorus, but "She's got" in the chorus isn't rhyming with eachother (when on Phrase + Mosaic or Expanded). It's small things like this (that are prevelant throughout my other songs) that I think we need to run back through and fix/figure out why some things are marked for rhymes while others do not. Is it because the word "She's" being filtered out somehow? But I think overall for our second point, we need to run back through my songs (not Eminem's) in the editor and ensure that for each engine option (and the inline toggle), the rhymes are showing up as they should be.
 
 
 
+But now looking through "The Perfect Woman", I see that in both profiles (except word), "about you" rhymes to eachother in the pre-chorus (it's on 2 separate lines), but "you" / "about you" and "taboo" are not seeing as rhymes when you and taboo are perfect rhymes. What's causing that break? Do we need to set it so perfect rhymes take priority over slant rhymes, or is it something different?
+
+
+
+That looks better. There was one other thing I noticed when looking at "The Perfect Woman" (while on Word and unchecked the same word rhymes), I still see "got" rhyming with itself in multiple lines in the chorus. Is this because "got" is being triggered as a rhyme with "heart"?
+
+
+
+Let's look into the lack of rhymes and suggested results for the following words:
+* Cruel / tool (should rhyme but I had to add manually)
+* Rewind
+
+
+
+
+Is there a point to having the "Phrase + Mosaic" 22k profile, or is that just leftovers from when I said to keep the old profile around? Also, can/should the "Classic (Word)" profile be updated from 22k to 173k?
+
+Then for the right click popup option, we need to change the keybind text for "Pin as target (Ctrl+Space)" to it lists Alt+Click instead (because Ctrl+Space prompts the rhyme suggestions, it doesn't pin a target).
 
 
 ===

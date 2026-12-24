@@ -687,7 +687,7 @@ pub fn show_word_context_menu(
     let menu_w = if menu.pinned_relation.is_some() {
         288.0_f32
     } else {
-        246.0_f32
+        256.0_f32
     };
     let est_h = if menu.pinned_relation.is_some() {
         166.0_f32
@@ -750,9 +750,9 @@ pub fn show_word_context_menu(
                     }
 
                     let pin_label = if is_pinned {
-                        format!("Unpin \"{}\"", menu.raw_word)
+                        format!("Unpin \"{}\" (Alt+Click)", menu.raw_word)
                     } else {
-                        format!("Pin \"{}\" as target (Ctrl+Space)", menu.raw_word)
+                        format!("Pin \"{}\" as target (Alt+Click)", menu.raw_word)
                     };
                     if menu_row_button(ui, &pin_label, palette.text_primary, palette) {
                         action = ContextMenuAction::TogglePin;

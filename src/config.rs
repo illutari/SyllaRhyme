@@ -58,26 +58,19 @@ impl WordSyllableMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RhymeProfile {
-    /// Original word-only rhyming engine using the 22.8K common English list (clean fallback).
+    /// Original word-only rhyming engine (individual word rhymes).
     ClassicWord,
-    /// Multi-word phrase & mosaic cadence engine using common English + lyrical contractions.
+    /// Multi-word phrase & mosaic cadence engine.
     PhraseMosaic,
-    /// Phrase & mosaic engine backed by the expanded ~173K verified English dictionary.
-    ExpandedLiterary,
 }
 
 impl RhymeProfile {
-    pub const ALL: [Self; 3] = [
-        Self::PhraseMosaic,
-        Self::ClassicWord,
-        Self::ExpandedLiterary,
-    ];
+    pub const ALL: [Self; 2] = [Self::PhraseMosaic, Self::ClassicWord];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::ClassicWord => "Classic (Word)",
             Self::PhraseMosaic => "Phrase + Mosaic",
-            Self::ExpandedLiterary => "Expanded (Literary + Phrase)",
         }
     }
 
@@ -85,24 +78,18 @@ impl RhymeProfile {
         match self {
             Self::ClassicWord => "Classic",
             Self::PhraseMosaic => "Phrase",
-            Self::ExpandedLiterary => "Expanded",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::ClassicWord => "Individual word rhymes only (22.8K common words)",
-            Self::PhraseMosaic => "Multi-word phrase & mosaic rhymes (22.8K common + lyrical)",
-            Self::ExpandedLiterary => "Phrase & mosaic rhymes + full 173K verified dictionary",
+            Self::ClassicWord => "Individual word rhymes only",
+            Self::PhraseMosaic => "Multi-word phrase & mosaic rhymes",
         }
     }
 
     pub fn uses_phrases(self) -> bool {
-        matches!(self, Self::PhraseMosaic | Self::ExpandedLiterary)
-    }
-
-    pub fn uses_expanded_vocab(self) -> bool {
-        matches!(self, Self::ExpandedLiterary)
+        matches!(self, Self::PhraseMosaic)
     }
 }
 
@@ -116,6 +103,7 @@ pub struct AppConfig {
     pub rhyme_scope: RhymeScope,
     pub include_slant_rhymes: bool,
     pub highlight_same_word_rhymes: bool,
+    pub expanded_dictionary: bool,
     pub rhyme_profile: RhymeProfile,
 }
 
@@ -129,6 +117,7 @@ impl Default for AppConfig {
             rhyme_scope: RhymeScope::Stanza,
             include_slant_rhymes: true,
             highlight_same_word_rhymes: false,
+            expanded_dictionary: false,
             rhyme_profile: RhymeProfile::PhraseMosaic,
         }
     }
@@ -151,7 +140,22 @@ impl AppConfig {
         let Ok(contents) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let mut cfg: Self = serde_json::from_str(&contents).unwrap_or_default();
+        // Seamlessly migrate legacy `"ExpandedLiterary"` profile to `PhraseMosaic` + `expanded_dictionary: true`.
+        let mut cfg: Self = if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&contents) {
+            if let Some(obj) = val.as_object_mut()
+                && obj.get("rhyme_profile").and_then(|v| v.as_str()) == Some("ExpandedLiterary")
+            {
+                obj.insert(
+                    "rhyme_profile".to_string(),
+                    serde_json::Value::String("PhraseMosaic".to_string()),
+                );
+                obj.entry("expanded_dictionary".to_string())
+                    .or_insert(serde_json::Value::Bool(true));
+            }
+            serde_json::from_value(val).unwrap_or_default()
+        } else {
+            Self::default()
+        };
         cfg.font_size = cfg
             .font_size
             .clamp(Self::MIN_FONT_SIZE, Self::MAX_FONT_SIZE);

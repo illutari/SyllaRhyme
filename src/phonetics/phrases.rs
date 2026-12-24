@@ -5,8 +5,8 @@ use phonetik::Phonetik;
 use super::overrides::RhymeOverrides;
 use super::rhymes::{
     RhymeGroup, RhymeScope, RhymeStrength, RhymeSuggestion, consonant_class_pub,
-    is_stop_word_pub, is_vowel_phoneme_pub, slice_edit_distance_pub, strip_stress_pub,
-    suggest_rhymes,
+    is_stop_word_pub, is_vowel_phoneme_pub, is_weak_phrase_prefix_pub, slice_edit_distance_pub,
+    strip_stress_pub, suggest_rhymes,
 };
 use super::syllables::{ResolvedWord, resolve_word};
 use super::tokenizer::{LineSpan, WordToken, tokenize_document};
@@ -211,28 +211,20 @@ fn words_match_in_phrase_prefix(
     va == vb
 }
 
-/// Trim leading stop words from short 2-word spans so we don't highlight trivial
-/// "[stop] + [rhyme]" pairs like `"is racing"` / `"a ghost"` / `"of light"` as phrases,
-/// while preserving substantive phrases like `"dripping on my face"`, `"so cold"`, `"with your life"`.
+/// Trim strictly weak leading scaffolding words (`a`, `the`, `is`, `of`, `to`, etc.) from
+/// 2-word spans so we don't highlight `"is racing"` / `"a ghost"` / `"of light"` as phrases,
+/// while preserving real clause/refrain phrases like `"She's got"`, `"Don't know"`, `"I'm still"`,
+/// `"dripping on my face"`, and `"with your life"`.
 fn trim_weak_phrase_start(first_w: usize, last_w: usize, words: &[WordToken]) -> Option<usize> {
     let mut start = first_w;
-    // Strip leading stop words if the resulting span would only have 1 content word + 1 stop word
-    // (or starts with an unstressed article/copula when the phrase is <= 2 words).
     while start < last_w {
         let span_len = last_w - start + 1;
-        let starts_stop = is_stop_word_pub(&words[start].normalized);
-        if !starts_stop {
+        if !is_weak_phrase_prefix_pub(&words[start].normalized) {
             break;
         }
-        // Keep a 3+ word repeated/bridged phrase (like "with your life" / "in the night"),
-        // UNLESS the very first word is an isolated stop word before another content word
-        // where only 2 words remain.
         if span_len >= 3 {
-            // Check that at least 2 words in the phrase are non-stop OR all 3+ words are a
-            // real multi-word refrain (e.g. "in the night" / "with your life").
             break;
         }
-        // For a 2-word span `[stop, anchor]`: only keep it if it's NOT a weak stop-word prefix!
         start += 1;
     }
     if start < last_w {
@@ -242,8 +234,8 @@ fn trim_weak_phrase_start(first_w: usize, last_w: usize, words: &[WordToken]) ->
     }
 }
 
-/// Detect multi-word rhyming phrases (back-extended from rhyming anchors) and single-word <-> 2-word
-/// mosaic rhymes within the active scope (`Stanza` or `Document`).
+/// Detect multi-word rhyming phrases (extended backwards & forwards from rhyming anchors) and
+/// single-word <-> 2-word mosaic rhymes within the active scope (`Stanza` or `Document`).
 ///
 /// Updates `groups` and `assignments` so words absorbed into a unified phrase share that phrase's
 /// color cleanly without double-underlining, and dissolves any singleton leftover groups.
@@ -265,8 +257,9 @@ pub fn detect_phrase_and_mosaic_rhymes(
     let mut phrase_spans: Vec<RhymePhraseSpan> = Vec::new();
     let mut word_in_phrase: Vec<bool> = vec![false; words.len()];
 
-    // Step 1: Extend existing cross-line rhyming anchor pairs backwards into multi-word phrases
-    // (e.g. `dripping on my face` <-> `slipping on my pace`, `in the night` <-> `in the light`).
+    // Step 1: Extend existing cross-line rhyming anchor pairs backwards AND forwards into
+    // multi-word phrases (e.g. `dripping on my face` <-> `slipping on my pace`,
+    // `That will replace me` <-> `That will erase me`, `She's got` <-> `She's got`).
     let snapshot_groups = groups.clone();
     let snapshot_assignments = assignments.to_vec();
 
@@ -276,7 +269,8 @@ pub fn detect_phrase_and_mosaic_rhymes(
             continue;
         }
 
-        let mut best_ext_for_anchor: HashMap<usize, (usize, RhymeStrength)> = HashMap::new();
+        // Map anchor_word_idx -> (back_ext, fwd_ext, strength)
+        let mut best_ext_for_anchor: HashMap<usize, (usize, usize, RhymeStrength)> = HashMap::new();
 
         for i in 0..members.len() {
             let ai = members[i];
@@ -290,15 +284,13 @@ pub fn detect_phrase_and_mosaic_rhymes(
                 if scope == RhymeScope::Stanza && wi.stanza_idx != wj.stanza_idx {
                     continue;
                 }
-                if !allow_same_word && wi.normalized == wj.normalized {
-                    continue;
-                }
                 let line_j = &lines[wj.line_idx];
 
-                let avail_i = ai - line_i.word_range.start;
-                let avail_j = aj - line_j.word_range.start;
-                let max_back = avail_i.min(avail_j).min(4);
-                let mut ext = 0usize;
+                // Walk backwards up to 4 words.
+                let avail_back_i = ai - line_i.word_range.start;
+                let avail_back_j = aj - line_j.word_range.start;
+                let max_back = avail_back_i.min(avail_back_j).min(4);
+                let mut back_ext = 0usize;
 
                 for step in 1..=max_back {
                     let pi = ai - step;
@@ -313,23 +305,67 @@ pub fn detect_phrase_and_mosaic_rhymes(
                         &resolved[pj],
                         &snapshot_assignments,
                     ) {
-                        ext = step;
+                        back_ext = step;
                     } else {
                         break;
                     }
                 }
 
-                // Trim weak 2-word `[stop_word, anchor]` prefixes before recording.
-                if ext >= 1 {
-                    let Some(trimmed_i) = trim_weak_phrase_start(ai - ext, ai, words) else {
-                        continue;
+                // Walk forwards up to 4 matching trailing words (e.g. `dripping on my face` /
+                // `slipping on my pace`, or `That will replace me` / `That will erase me`).
+                let avail_fwd_i = (line_i.word_range.end - 1).saturating_sub(ai);
+                let avail_fwd_j = (line_j.word_range.end - 1).saturating_sub(aj);
+                let max_fwd = avail_fwd_i.min(avail_fwd_j).min(4);
+                let mut fwd_ext = 0usize;
+
+                for step in 1..=max_fwd {
+                    let ni = ai + step;
+                    let nj = aj + step;
+                    if word_in_phrase[ni] || word_in_phrase[nj] {
+                        break;
+                    }
+                    if words_match_in_phrase_prefix(
+                        &words[ni],
+                        &resolved[ni],
+                        &words[nj],
+                        &resolved[nj],
+                        &snapshot_assignments,
+                    ) {
+                        fwd_ext = step;
+                    } else {
+                        break;
+                    }
+                }
+
+                // Skip purely identical repeated phrases unless `allow_same_word` is enabled!
+                if back_ext + fwd_ext >= 1 {
+                    let eff_first_i = match trim_weak_phrase_start(ai - back_ext, ai + fwd_ext, words)
+                    {
+                        Some(s) => s,
+                        None => continue,
                     };
-                    let Some(trimmed_j) = trim_weak_phrase_start(aj - ext, aj, words) else {
-                        continue;
+                    let eff_first_j = match trim_weak_phrase_start(aj - back_ext, aj + fwd_ext, words)
+                    {
+                        Some(s) => s,
+                        None => continue,
                     };
-                    let eff_ext = (ai - trimmed_i).min(aj - trimmed_j);
-                    if eff_ext == 0 {
+                    let eff_back = (ai - eff_first_i).min(aj - eff_first_j);
+                    if eff_back + fwd_ext == 0 {
                         continue;
+                    }
+
+                    // If same-word highlighting is OFF, require at least one pair of distinct
+                    // rhyming words inside the phrase (e.g. `dripping`/`slipping` or `replace`/`erase`),
+                    // whereas when same-word highlighting is ON, repeated refrains like `She's got`
+                    // and `Don't know` highlight cleanly!
+                    if !allow_same_word {
+                        let span_len = eff_back + fwd_ext + 1;
+                        let all_identical = (0..span_len).all(|k| {
+                            words[ai - eff_back + k].normalized == words[aj - eff_back + k].normalized
+                        });
+                        if all_identical {
+                            continue;
+                        }
                     }
 
                     let strength_i = snapshot_assignments[ai]
@@ -346,22 +382,23 @@ pub fn detect_phrase_and_mosaic_rhymes(
                         RhymeStrength::Slant
                     };
 
+                    let total_span = eff_back + fwd_ext;
                     best_ext_for_anchor
                         .entry(ai)
                         .and_modify(|e| {
-                            if eff_ext > e.0 {
-                                *e = (eff_ext, strength);
+                            if total_span > e.0 + e.1 {
+                                *e = (eff_back, fwd_ext, strength);
                             }
                         })
-                        .or_insert((eff_ext, strength));
+                        .or_insert((eff_back, fwd_ext, strength));
                     best_ext_for_anchor
                         .entry(aj)
                         .and_modify(|e| {
-                            if eff_ext > e.0 {
-                                *e = (eff_ext, strength);
+                            if total_span > e.0 + e.1 {
+                                *e = (eff_back, fwd_ext, strength);
                             }
                         })
-                        .or_insert((eff_ext, strength));
+                        .or_insert((eff_back, fwd_ext, strength));
                 }
             }
         }
@@ -370,7 +407,7 @@ pub fn detect_phrase_and_mosaic_rhymes(
             let group_id = group.color_index;
             let mut entries: Vec<(usize, usize, RhymeStrength)> = best_ext_for_anchor
                 .into_iter()
-                .map(|(anchor, (ext, s))| (anchor - ext, anchor, s))
+                .map(|(anchor, (back, fwd, s))| (anchor - back, anchor + fwd, s))
                 .collect();
             entries.sort_by_key(|(start, _, _)| *start);
 
@@ -378,6 +415,14 @@ pub fn detect_phrase_and_mosaic_rhymes(
                 if (first_w..=last_w).any(|w| word_in_phrase[w]) {
                     continue;
                 }
+                // If this phrase's *ending* word belonged to another rhyme group (e.g. `about you`
+                // absorbing `you`, which rhymed with `taboo`; or `dripping on my face` absorbing
+                // `face`/`pace`, which rhymed with `space` on a 3rd line), carry over any remaining
+                // un-phrased members of that ending word's rhyme group so they aren't orphaned!
+                let absorbed_tail_group = snapshot_assignments[last_w]
+                    .map(|(old_g, _)| old_g)
+                    .filter(|&old_g| old_g != group_id);
+
                 for w in first_w..=last_w {
                     word_in_phrase[w] = true;
                     assignments[w] = Some((group_id, strength));
@@ -385,12 +430,153 @@ pub fn detect_phrase_and_mosaic_rhymes(
                         groups[group_id].word_indices.push(w);
                     }
                 }
+
+                if let Some(old_g) = absorbed_tail_group {
+                    let old_members = snapshot_groups[old_g].word_indices.clone();
+                    for other_w in old_members {
+                        if !word_in_phrase[other_w]
+                            && assignments[other_w].is_some_and(|(cur_g, _)| cur_g == old_g)
+                        {
+                            let other_strength = snapshot_assignments[other_w]
+                                .map(|(_, s)| s)
+                                .unwrap_or(strength);
+                            assignments[other_w] = Some((group_id, other_strength));
+                            if !groups[group_id].word_indices.contains(&other_w) {
+                                groups[group_id].word_indices.push(other_w);
+                            }
+                        }
+                    }
+                }
+
                 phrase_spans.push(RhymePhraseSpan {
                     group_id,
                     color_index: group.color_index,
                     first_word_idx: first_w,
                     last_word_idx: last_w,
                     strength,
+                });
+            }
+        }
+    }
+
+    // Step 1b: When `allow_same_word` is ON, also detect repeated 2-4 word refrain starts
+    // across lines (like `"She's got"` on L26/L27/L28 or `"Don't know"` on L18/L19) even if
+    // the repeated word pair wasn't already seeded by a different rhyming word!
+    if allow_same_word {
+        // Protect line-end distinct rhyme anchors (e.g. `you` / `taboo`) from being stolen
+        // by a repeated same-word bigram, while allowing line-start refrains like `She's got`.
+        let is_protected_end_rhyme = |widx: usize| -> bool {
+            if !words[widx].is_line_end {
+                return false;
+            }
+            let Some((gid, _)) = assignments[widx] else {
+                return false;
+            };
+            let my_norm = &words[widx].normalized;
+            groups[gid]
+                .word_indices
+                .iter()
+                .any(|&other| &words[other].normalized != my_norm)
+        };
+
+        // Group consecutive 2-word bigrams not already in a phrase, skipping weak scaffolding prefixes.
+        let mut by_bigram: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        let mut bigram_order: Vec<(String, String)> = Vec::new();
+        for line in lines {
+            if line.is_blank || line.word_range.len() < 2 {
+                continue;
+            }
+            for w0 in line.word_range.start..(line.word_range.end - 1) {
+                let w1 = w0 + 1;
+                if word_in_phrase[w0]
+                    || word_in_phrase[w1]
+                    || is_protected_end_rhyme(w0)
+                    || is_protected_end_rhyme(w1)
+                {
+                    continue;
+                }
+                if is_weak_phrase_prefix_pub(&words[w0].normalized) {
+                    continue;
+                }
+                // At least one of the two words shouldn't be a tiny stop word (so `She's got`,
+                // `Don't know`, `I'm still` pass, while `to the` / `in a` are skipped).
+                if is_stop_word_pub(&words[w0].normalized)
+                    && is_stop_word_pub(&words[w1].normalized)
+                {
+                    continue;
+                }
+                let key = (words[w0].normalized.clone(), words[w1].normalized.clone());
+                if !by_bigram.contains_key(&key) {
+                    bigram_order.push(key.clone());
+                }
+                by_bigram.entry(key).or_default().push(w0);
+            }
+        }
+
+        for key in bigram_order {
+            let starts = &by_bigram[&key];
+            // Partition occurrences by stanza if stanza-scoped.
+            let mut by_bucket: HashMap<usize, Vec<usize>> = HashMap::new();
+            for &w0 in starts {
+                let bkey = match scope {
+                    RhymeScope::Stanza => words[w0].stanza_idx,
+                    RhymeScope::Document => 0,
+                    RhymeScope::Off => unreachable!(),
+                };
+                by_bucket.entry(bkey).or_default().push(w0);
+            }
+            for (_, bucket_starts) in by_bucket {
+                // Require occurrences on at least 2 distinct lines and not already in a phrase.
+                let valid: Vec<usize> = bucket_starts
+                    .into_iter()
+                    .filter(|&w0| !word_in_phrase[w0] && !word_in_phrase[w0 + 1])
+                    .collect();
+                if valid.len() < 2 {
+                    continue;
+                }
+                let first_line = words[valid[0]].line_idx;
+                if !valid.iter().any(|&w0| words[w0].line_idx != first_line) {
+                    continue;
+                }
+
+                // Extend forward if ALL occurrences also share the 3rd/4th word (e.g. "Working with the machine").
+                let mut len = 2usize;
+                while len < 4 {
+                    let can_extend = valid.iter().all(|&w0| {
+                        let line = &lines[words[w0].line_idx];
+                        w0 + len < line.word_range.end && !word_in_phrase[w0 + len]
+                    });
+                    if !can_extend {
+                        break;
+                    }
+                    let next_word = &words[valid[0] + len].normalized;
+                    if valid.iter().all(|&w0| &words[w0 + len].normalized == next_word) {
+                        len += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                // Reuse existing group of the second word if all share it, else allocate a clean group.
+                let group_id = groups.len();
+                let mut group_words = Vec::new();
+                for &w0 in &valid {
+                    for w in w0..(w0 + len) {
+                        word_in_phrase[w] = true;
+                        assignments[w] = Some((group_id, RhymeStrength::Perfect));
+                        group_words.push(w);
+                    }
+                    phrase_spans.push(RhymePhraseSpan {
+                        group_id,
+                        color_index: group_id,
+                        first_word_idx: w0,
+                        last_word_idx: w0 + len - 1,
+                        strength: RhymeStrength::Perfect,
+                    });
+                }
+                groups.push(RhymeGroup {
+                    color_index: group_id,
+                    word_indices: group_words,
                 });
             }
         }
@@ -524,6 +710,7 @@ pub fn detect_phrase_and_mosaic_rhymes(
 pub fn suggest_phrase_rhymes(
     engine: &Phonetik,
     common_words: &CommonWordList,
+    tail_bridges: &HashMap<String, String>,
     mosaic_index: &MosaicIndex,
     overrides: &RhymeOverrides,
     phrase_raw: &str,
@@ -549,6 +736,7 @@ pub fn suggest_phrase_rhymes(
         let sugs = suggest_rhymes(
             engine,
             common_words,
+            tail_bridges,
             overrides,
             resolved[0].phonemes.as_deref(),
             &resolved[0].lookup_key,
@@ -624,6 +812,7 @@ pub fn suggest_phrase_rhymes(
     let last_rhymes = suggest_rhymes(
         engine,
         common_words,
+        tail_bridges,
         overrides,
         last_res.phonemes.as_deref(),
         &last_res.lookup_key,
@@ -648,6 +837,7 @@ pub fn suggest_phrase_rhymes(
     let prev_rhymes = suggest_rhymes(
         engine,
         common_words,
+        tail_bridges,
         overrides,
         prev_res.phonemes.as_deref(),
         &prev_res.lookup_key,

@@ -14,10 +14,43 @@ use crate::app::SyllaRhymeApp;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).and_then(|a| a.to_str()) == Some("--word")
+        && let Some(word) = args.get(2).and_then(|w| w.to_str())
+    {
+        let expanded = args
+            .iter()
+            .skip(3)
+            .any(|a| a.to_str() == Some("--expanded"));
+        let mut engine = phonetics::PhoneticEngine::new();
+        let overrides = phonetics::overrides::RhymeOverrides::default();
+        let (res, sugs) = engine.suggest_rhymes_for_word(word, &overrides, true, expanded, 30);
+        println!("Word '{word}' (expanded={expanded}): {:?}", res);
+        println!(
+            "Suggestions ({}): {:?}",
+            sugs.len(),
+            sugs.iter()
+                .map(|s| format!("{}({},{}s)", s.word, s.kind_label, s.syllables))
+                .collect::<Vec<_>>()
+        );
+        return Ok(());
+    }
+
     if args.get(1).and_then(|a| a.to_str()) == Some("--analyze")
         && let Some(path) = args.get(2)
     {
-        run_cli_analyze(PathBuf::from(path));
+        let mut profile = config::RhymeProfile::PhraseMosaic;
+        let mut same_word = false;
+        let mut i = 3;
+        while i < args.len() {
+            match args[i].to_str() {
+                Some("--classic") => profile = config::RhymeProfile::ClassicWord,
+                Some("--phrase") => profile = config::RhymeProfile::PhraseMosaic,
+                Some("--same-word") => same_word = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        run_cli_analyze(PathBuf::from(path), profile, same_word);
         return Ok(());
     }
 
@@ -44,7 +77,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-fn run_cli_analyze(path: PathBuf) {
+fn run_cli_analyze(path: PathBuf, profile: config::RhymeProfile, same_word: bool) {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         eprintln!("Could not read {}", path.display());
         return;
@@ -57,12 +90,14 @@ fn run_cli_analyze(path: PathBuf) {
         &overrides,
         phonetics::rhymes::RhymeScope::Stanza,
         true,
-        false,
-        config::RhymeProfile::PhraseMosaic,
+        same_word,
+        profile,
     );
     println!(
-        "=== {} ({} lines, {} words, {} syl, {} groups, {} phrases) ===",
+        "=== {} [{}, same_word={}] ({} lines, {} words, {} syl, {} groups, {} phrases) ===",
         path.display(),
+        profile.short_label(),
+        same_word,
         analysis.lines.len(),
         analysis.words.len(),
         analysis.total_syllables,

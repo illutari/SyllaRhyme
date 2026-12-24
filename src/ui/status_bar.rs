@@ -113,6 +113,18 @@ pub fn show_status_bar(
                         ui.separator();
                         if ui
                             .checkbox(
+                                &mut config.expanded_dictionary,
+                                "Expanded Dictionary (173K)",
+                            )
+                            .on_hover_text(
+                                "Append rarer verified English words below common rhyme suggestions (applies to both profiles)",
+                            )
+                            .changed()
+                        {
+                            action = StatusBarAction::ConfigChanged;
+                        }
+                        if ui
+                            .checkbox(
                                 &mut config.highlight_same_word_rhymes,
                                 "Highlight Same-Word Rhymes",
                             )

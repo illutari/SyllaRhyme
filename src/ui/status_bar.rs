@@ -19,6 +19,7 @@ pub enum StatusBarAction {
     Undo,
     Redo,
     LoadExample,
+    OpenSettings,
     OpenDocumentation,
     OpenShortcuts,
     OpenAbout,
@@ -195,6 +196,18 @@ pub fn show_status_bar(
                     },
                 );
 
+                // Settings popup button (between Engine and Help), styled identically to Engine & Help.
+                if ui
+                    .button(
+                        egui::RichText::new("Settings")
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    )
+                    .clicked()
+                {
+                    action = StatusBarAction::OpenSettings;
+                }
+
                 // Help / Info menu (Documentation, Shortcuts, Release Notes, About).
                 ui.menu_button(
                     egui::RichText::new("Help")
@@ -270,25 +283,38 @@ pub fn show_status_bar(
                 // Right side: fixed-width stationary controls so cycling labels never shifts
                 // neighboring buttons under the pointer.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
 
                     let non_blank_lines = analysis
                         .lines
                         .iter()
                         .filter(|l| !l.span.is_blank)
                         .count();
+                    let word_count = analysis.words.len();
+                    let syl_count = analysis.total_syllables;
+                    let rhyme_count = analysis.underlined_rhyme_count();
+                    let compact_stats =
+                        format!("{non_blank_lines} L · {word_count} W · {syl_count} S · {rhyme_count} R");
+                    let full_stats_tooltip = format!(
+                        "{}\n{}\n{}\n{}",
+                        pluralize(non_blank_lines, "line", "lines"),
+                        pluralize(word_count, "word", "words"),
+                        pluralize(syl_count, "syllable", "syllables"),
+                        pluralize(rhyme_count, "rhyme", "rhymes"),
+                    );
                     ui.allocate_ui_with_layout(
-                        Vec2::new(88.0, 22.0),
+                        Vec2::new(152.0, 22.0),
                         Layout::right_to_left(Align::Center),
                         |ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{non_blank_lines} ln · {} syl",
-                                    analysis.total_syllables
-                                ))
-                                .size(11.5)
-                                .color(palette.text_muted),
-                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(compact_stats)
+                                        .size(11.5)
+                                        .color(palette.text_muted),
+                                )
+                                .sense(egui::Sense::hover()),
+                            )
+                            .on_hover_text(full_stats_tooltip);
                         },
                     );
 
@@ -297,7 +323,7 @@ pub fn show_status_bar(
                     if fixed_pill_button(
                         ui,
                         &format!("Theme: {}", config.theme.label()),
-                        84.0,
+                        78.0,
                         false,
                         true,
                         palette,
@@ -313,7 +339,7 @@ pub fn show_status_bar(
                     if fixed_pill_button(
                         ui,
                         "Slant",
-                        48.0,
+                        42.0,
                         rhymes_on && config.include_slant_rhymes,
                         rhymes_on,
                         palette,
@@ -328,7 +354,7 @@ pub fn show_status_bar(
                     if fixed_pill_button(
                         ui,
                         &format!("Rhymes: {}", config.rhyme_scope.label()),
-                        104.0,
+                        96.0,
                         rhymes_on,
                         true,
                         palette,
@@ -343,7 +369,7 @@ pub fn show_status_bar(
                     if fixed_pill_button(
                         ui,
                         &format!("Words: {}", config.word_syllable_mode.label()),
-                        94.0,
+                        86.0,
                         config.word_syllable_mode != crate::config::WordSyllableMode::Off,
                         true,
                         palette,
@@ -358,7 +384,7 @@ pub fn show_status_bar(
                     if fixed_pill_button(
                         ui,
                         "Lines",
-                        48.0,
+                        44.0,
                         config.show_line_syllables,
                         true,
                         palette,
@@ -374,6 +400,14 @@ pub fn show_status_bar(
         });
 
     action
+}
+
+fn pluralize(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("{count} {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
 }
 
 fn fixed_pill_button(
@@ -402,4 +436,19 @@ fn fixed_pill_button(
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(4));
     ui.add_enabled(enabled, btn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pluralizes_counts_for_zero_one_and_many() {
+        assert_eq!(pluralize(0, "line", "lines"), "0 lines");
+        assert_eq!(pluralize(1, "line", "lines"), "1 line");
+        assert_eq!(pluralize(2, "line", "lines"), "2 lines");
+        assert_eq!(pluralize(0, "rhyme", "rhymes"), "0 rhymes");
+        assert_eq!(pluralize(1, "rhyme", "rhymes"), "1 rhyme");
+        assert_eq!(pluralize(12, "syllable", "syllables"), "12 syllables");
+    }
 }

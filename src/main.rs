@@ -60,7 +60,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("syllarhyme")
         .with_title("SyllaRhyme")
-        .with_inner_size([920.0, 720.0])
+        .with_inner_size([980.0, 720.0])
         .with_min_inner_size([480.0, 360.0]);
     if let Some((rgba, width, height)) = theme::load_app_icon_rgba() {
         viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData {
@@ -83,7 +83,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "SyllaRhyme",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(SyllaRhymeApp::new(initial_file)))),
+        Box::new(move |cc| Ok(Box::new(SyllaRhymeApp::new(&cc.egui_ctx, initial_file)))),
     )
 }
 

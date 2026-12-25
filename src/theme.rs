@@ -1,12 +1,188 @@
 use std::io::Read;
+use std::sync::Arc;
 
-use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
 use flate2::read::GzDecoder;
 
-use crate::config::ThemeMode;
+use crate::config::{EditorFontFamily, ThemeMode};
 
 const APP_ICON_RGBA_GZ: &[u8] = include_bytes!("../assets/icons/syllarhyme_128_rgba.gz");
 pub const APP_ICON_SIZE: u32 = 128;
+
+const FAMILY_SYSTEM_SERIF: &str = "editor_system_serif";
+const FAMILY_SYSTEM_SANS: &str = "editor_system_sans";
+const FAMILY_SYSTEM_MONO: &str = "editor_system_mono";
+
+/// Tracks optional OS fonts discovered and registered into egui's font definitions at startup.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedEditorFonts {
+    pub serif_name: Option<&'static str>,
+    pub sans_name: Option<&'static str>,
+    pub mono_name: Option<&'static str>,
+}
+
+impl LoadedEditorFonts {
+    pub fn resolve_family(&self, choice: EditorFontFamily) -> FontFamily {
+        match choice {
+            EditorFontFamily::SansSerif => FontFamily::Proportional,
+            EditorFontFamily::Monospace => FontFamily::Monospace,
+            EditorFontFamily::SystemSerif => {
+                if self.serif_name.is_some() {
+                    FontFamily::Name(FAMILY_SYSTEM_SERIF.into())
+                } else {
+                    FontFamily::Proportional
+                }
+            }
+            EditorFontFamily::SystemSans => {
+                if self.sans_name.is_some() {
+                    FontFamily::Name(FAMILY_SYSTEM_SANS.into())
+                } else {
+                    FontFamily::Proportional
+                }
+            }
+            EditorFontFamily::SystemMono => {
+                if self.mono_name.is_some() {
+                    FontFamily::Name(FAMILY_SYSTEM_MONO.into())
+                } else {
+                    FontFamily::Monospace
+                }
+            }
+        }
+    }
+
+    pub fn loaded_label(&self, choice: EditorFontFamily) -> Option<&'static str> {
+        match choice {
+            EditorFontFamily::SansSerif => Some("Ubuntu Light (built-in)"),
+            EditorFontFamily::Monospace => Some("Hack (built-in)"),
+            EditorFontFamily::SystemSerif => self.serif_name,
+            EditorFontFamily::SystemSans => self.sans_name,
+            EditorFontFamily::SystemMono => self.mono_name,
+        }
+    }
+}
+
+/// Discover and register standard system Serif, Sans, and Monospace fonts once at startup,
+/// preserving egui's built-in fallback chain so Unicode symbols never break.
+pub fn install_editor_fonts(ctx: &egui::Context) -> LoadedEditorFonts {
+    type FontCandidates = &'static [(&'static str, &'static str)];
+    let mut fonts = FontDefinitions::default();
+    let mut loaded = LoadedEditorFonts::default();
+
+    #[cfg(target_os = "linux")]
+    let (serif_candidates, sans_candidates, mono_candidates): (
+        FontCandidates,
+        FontCandidates,
+        FontCandidates,
+    ) = (
+        &[
+            ("Noto Serif", "/usr/share/fonts/noto/NotoSerif-Regular.ttf"),
+            ("Noto Serif", "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf"),
+            ("DejaVu Serif", "/usr/share/fonts/TTF/DejaVuSerif.ttf"),
+            ("DejaVu Serif", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
+            ("Liberation Serif", "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf"),
+            ("Liberation Serif", "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"),
+            ("FreeSerif", "/usr/share/fonts/gnu-free/FreeSerif.otf"),
+        ],
+        &[
+            ("Inter", "/usr/share/fonts/inter/Inter-Regular.otf"),
+            ("Inter", "/usr/share/fonts/TTF/Inter-Regular.ttf"),
+            ("Noto Sans", "/usr/share/fonts/noto/NotoSans-Regular.ttf"),
+            ("Noto Sans", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+            ("DejaVu Sans", "/usr/share/fonts/TTF/DejaVuSans.ttf"),
+            ("DejaVu Sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            ("Liberation Sans", "/usr/share/fonts/liberation/LiberationSans-Regular.ttf"),
+            ("Liberation Sans", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        ],
+        &[
+            ("JetBrains Mono", "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf"),
+            ("JetBrains Mono", "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf"),
+            ("JetBrains Mono", "/usr/share/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf"),
+            ("Fira Code", "/usr/share/fonts/TTF/FiraCode-Regular.ttf"),
+            ("DejaVu Sans Mono", "/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
+            ("DejaVu Sans Mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+            ("Liberation Mono", "/usr/share/fonts/liberation/LiberationMono-Regular.ttf"),
+            ("Liberation Mono", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
+        ],
+    );
+
+    #[cfg(target_os = "windows")]
+    let (serif_candidates, sans_candidates, mono_candidates): (
+        FontCandidates,
+        FontCandidates,
+        FontCandidates,
+    ) = (
+        &[
+            ("Georgia", r"C:\Windows\Fonts\georgia.ttf"),
+            ("Times New Roman", r"C:\Windows\Fonts\times.ttf"),
+            ("Palatino", r"C:\Windows\Fonts\pala.ttf"),
+        ],
+        &[
+            ("Segoe UI", r"C:\Windows\Fonts\segoeui.ttf"),
+            ("Calibri", r"C:\Windows\Fonts\calibri.ttf"),
+            ("Arial", r"C:\Windows\Fonts\arial.ttf"),
+        ],
+        &[
+            ("Cascadia Mono", r"C:\Windows\Fonts\CascadiaMono.ttf"),
+            ("Consolas", r"C:\Windows\Fonts\consola.ttf"),
+            ("Courier New", r"C:\Windows\Fonts\cour.ttf"),
+        ],
+    );
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let (serif_candidates, sans_candidates, mono_candidates): (
+        FontCandidates,
+        FontCandidates,
+        FontCandidates,
+    ) = (&[], &[], &[]);
+
+    let register = |fonts: &mut FontDefinitions,
+                    family_key: &'static str,
+                    fallback: FontFamily,
+                    candidates: &[(&'static str, &str)]|
+     -> Option<&'static str> {
+        for &(display_name, path) in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                let data_key = format!("{family_key}_data");
+                fonts
+                    .font_data
+                    .insert(data_key.clone(), Arc::new(FontData::from_owned(bytes)));
+                let mut chain = vec![data_key];
+                if let Some(defaults) = fonts.families.get(&fallback) {
+                    chain.extend(defaults.iter().cloned());
+                }
+                fonts
+                    .families
+                    .insert(FontFamily::Name(family_key.into()), chain);
+                return Some(display_name);
+            }
+        }
+        None
+    };
+
+    loaded.serif_name = register(
+        &mut fonts,
+        FAMILY_SYSTEM_SERIF,
+        FontFamily::Proportional,
+        serif_candidates,
+    );
+    loaded.sans_name = register(
+        &mut fonts,
+        FAMILY_SYSTEM_SANS,
+        FontFamily::Proportional,
+        sans_candidates,
+    );
+    loaded.mono_name = register(
+        &mut fonts,
+        FAMILY_SYSTEM_MONO,
+        FontFamily::Monospace,
+        mono_candidates,
+    );
+
+    if loaded.serif_name.is_some() || loaded.sans_name.is_some() || loaded.mono_name.is_some() {
+        ctx.set_fonts(fonts);
+    }
+    loaded
+}
 
 /// Decode the embedded 128×128 RGBA SyllaRhyme app icon (for OS window icon and About modal).
 pub fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {

@@ -21,6 +21,7 @@ pub struct MinimapInput<'a> {
     pub content_height: f32,
     pub viewport_height: f32,
     pub scroll_y: f32,
+    pub scroll_speed: f32,
     pub caret_char: Option<usize>,
     pub popup_open: bool,
 }
@@ -84,6 +85,7 @@ pub fn show_minimap_and_scrollbar(
         scroll_y,
         scroll_frac,
         caret_doc_y,
+        input.scroll_speed,
         input.popup_open,
     ) {
         new_scroll_y = Some(sb_y);
@@ -142,17 +144,24 @@ fn render_minimap(
     let mut drag_offset = load_drag_offset(ui.ctx(), drag_id);
     let mut requested_scroll: Option<f32> = None;
 
-    if !input.popup_open {
-        let pointer = ui.ctx().input(|i| {
+    let (primary_pressed, primary_down, interact_pos, hover_pos, smooth_y, raw_y) =
+        ui.ctx().input(|i| {
             (
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
                 i.pointer.interact_pos().or(i.pointer.latest_pos()),
+                i.pointer.hover_pos(),
                 i.smooth_scroll_delta.y,
+                i.raw_scroll_delta.y,
             )
         });
-        let (primary_pressed, primary_down, interact_pos, wheel_y) = pointer;
+    let wheel_y = if smooth_y.abs() > 0.01 { smooth_y } else { raw_y };
+    let rail_layer = ui.layer_id();
+    let pointer_directly_over_rail = hover_pos.is_some_and(|p| {
+        rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == rail_layer)
+    });
 
+    if !input.popup_open {
         if primary_pressed
             && let Some(pos) = interact_pos
             && rect.contains(pos)
@@ -188,12 +197,13 @@ fn render_minimap(
         } else if !primary_down {
             drag_offset = None;
         }
-
-        if resp.hovered() && wheel_y.abs() > 0.01 && max_scroll > 0.5 {
-            requested_scroll = Some((scroll_y - wheel_y).clamp(0.0, max_scroll));
-        }
     } else {
         drag_offset = None;
+    }
+
+    if pointer_directly_over_rail && wheel_y.abs() > 0.01 && max_scroll > 0.5 {
+        requested_scroll =
+            Some((scroll_y - wheel_y * input.scroll_speed).clamp(0.0, max_scroll));
     }
 
     save_drag_offset(ui.ctx(), drag_id, drag_offset);
@@ -402,6 +412,7 @@ fn render_scrollbar(
     scroll_y: f32,
     scroll_frac: f32,
     caret_doc_y: Option<f32>,
+    scroll_speed: f32,
     popup_open: bool,
 ) -> Option<f32> {
     let sense = if popup_open {
@@ -440,16 +451,24 @@ fn render_scrollbar(
     let mut drag_offset = load_drag_offset(ui.ctx(), drag_id);
     let mut requested_scroll: Option<f32> = None;
 
-    if !popup_open {
-        let (primary_pressed, primary_down, interact_pos, wheel_y) = ui.ctx().input(|i| {
+    let (primary_pressed, primary_down, interact_pos, hover_pos, smooth_y, raw_y) =
+        ui.ctx().input(|i| {
             (
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
                 i.pointer.interact_pos().or(i.pointer.latest_pos()),
+                i.pointer.hover_pos(),
                 i.smooth_scroll_delta.y,
+                i.raw_scroll_delta.y,
             )
         });
+    let wheel_y = if smooth_y.abs() > 0.01 { smooth_y } else { raw_y };
+    let rail_layer = ui.layer_id();
+    let pointer_directly_over_rail = hover_pos.is_some_and(|p| {
+        rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == rail_layer)
+    });
 
+    if !popup_open {
         if primary_pressed
             && let Some(pos) = interact_pos
             && rect.contains(pos)
@@ -485,12 +504,12 @@ fn render_scrollbar(
         } else if !primary_down {
             drag_offset = None;
         }
-
-        if resp.hovered() && wheel_y.abs() > 0.01 && max_scroll > 0.5 {
-            requested_scroll = Some((scroll_y - wheel_y).clamp(0.0, max_scroll));
-        }
     } else {
         drag_offset = None;
+    }
+
+    if pointer_directly_over_rail && wheel_y.abs() > 0.01 && max_scroll > 0.5 {
+        requested_scroll = Some((scroll_y - wheel_y * scroll_speed).clamp(0.0, max_scroll));
     }
 
     save_drag_offset(ui.ctx(), drag_id, drag_offset);

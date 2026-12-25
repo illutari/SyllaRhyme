@@ -53,6 +53,27 @@ pub struct DocumentAnalysis {
 }
 
 impl DocumentAnalysis {
+    /// Count the exact number of rhymes underlined by the active engine profile:
+    /// each continuous phrase span counts as 1 rhyme underline, plus each standalone
+    /// underlined word not already covered by a phrase span.
+    pub fn underlined_rhyme_count(&self) -> usize {
+        let mut covered = vec![false; self.words.len()];
+        for span in &self.phrase_spans {
+            for widx in span.first_word_idx..=span.last_word_idx {
+                if widx < covered.len() {
+                    covered[widx] = true;
+                }
+            }
+        }
+        let standalone = self
+            .words
+            .iter()
+            .enumerate()
+            .filter(|(idx, w)| !covered[*idx] && w.rhyme_group.is_some())
+            .count();
+        self.phrase_spans.len() + standalone
+    }
+
     /// Find the word index containing or immediately touching a given char index.
     pub fn word_at_char(&self, char_idx: usize) -> Option<usize> {
         // Binary search or linear scan; documents are typically hundreds to a few thousand words.
@@ -881,6 +902,31 @@ I see the light inbound";
             .unwrap()
             .rhyme_group;
         assert!(g_got.is_some() && g_got == g_shotgun);
+
+        // Verify underlined_rhyme_count reflects active profile (Classic words vs Phrase spans + standalone words).
+        let classic_count = engine
+            .analyze_document(
+                poem,
+                &overrides,
+                RhymeScope::Stanza,
+                true,
+                false,
+                RhymeProfile::ClassicWord,
+            )
+            .underlined_rhyme_count();
+        assert_eq!(classic_count, 6); // dripping, face, down, slipping, pace, inbound
+        assert_eq!(analysis.underlined_rhyme_count(), 4); // 2 phrase spans + down + inbound
+        let off_count = engine
+            .analyze_document(
+                poem,
+                &overrides,
+                RhymeScope::Off,
+                true,
+                false,
+                RhymeProfile::PhraseMosaic,
+            )
+            .underlined_rhyme_count();
+        assert_eq!(off_count, 0);
     }
 
     #[test]

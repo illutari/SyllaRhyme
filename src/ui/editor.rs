@@ -8,7 +8,7 @@ use crate::config::{AppConfig, WordSyllableMode};
 use crate::phonetics::rhymes::RhymeStrength;
 use crate::phonetics::tokenizer::bracket_byte_ranges;
 use crate::phonetics::{AnalyzedWord, DocumentAnalysis};
-use crate::theme::Palette;
+use crate::theme::{LoadedEditorFonts, Palette};
 use crate::ui::minimap::{MinimapInput, RIGHT_RAIL_WIDTH, show_minimap_and_scrollbar};
 
 /// Events emitted by the editor canvas for the app state to handle.
@@ -51,6 +51,7 @@ pub fn show_editor(
     text: &mut String,
     analysis: &DocumentAnalysis,
     config: &AppConfig,
+    loaded_fonts: &LoadedEditorFonts,
     palette: &Palette,
     pinned_word_idx: Option<usize>,
     last_caret: Option<CCursorRange>,
@@ -68,7 +69,7 @@ pub fn show_editor(
     let mut editor_rect = last_editor_rect.unwrap_or(Rect::NOTHING);
 
     let font_size = config.font_size;
-    let font_id = FontId::new(font_size, FontFamily::Proportional);
+    let font_id = FontId::new(font_size, loaded_fonts.resolve_family(config.font_family));
     let line_height = match config.word_syllable_mode {
         WordSyllableMode::Inline => (font_size * 1.98).round(),
         WordSyllableMode::Hover | WordSyllableMode::Off => (font_size * 1.56).round(),
@@ -266,6 +267,27 @@ pub fn show_editor(
             .layout(egui::Layout::top_down(Align::Min)),
     );
     editor_ui.set_clip_rect(editor_region_rect);
+
+    // Temporarily apply user's `scroll_speed` multiplier to vertical scroll inputs while
+    // the main editor ScrollArea runs (whenever the pointer is directly over the editor canvas,
+    // even if the Settings modal is open elsewhere on screen so users can live-test scroll speed!),
+    // then restore them immediately so minimap/scrollbar/modals aren't double-scaled.
+    let mut saved_scroll: Option<(Vec2, Vec2)> = None;
+    let wheel_ptr = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
+    let editor_layer = ui.layer_id();
+    let pointer_on_editor = wheel_ptr.is_some_and(|p| {
+        editor_region_rect.contains(p)
+            && ui.ctx().layer_id_at(p).is_none_or(|l| l == editor_layer)
+    });
+    if (config.scroll_speed - 1.0).abs() > 0.01 && pointer_on_editor {
+        ui.ctx().input_mut(|i| {
+            saved_scroll = Some((i.smooth_scroll_delta, i.raw_scroll_delta));
+            i.smooth_scroll_delta.y *= config.scroll_speed;
+            i.raw_scroll_delta.y *= config.scroll_speed;
+        });
+    }
 
     let scroll_out = ScrollArea::vertical()
         .id_salt("syllarhyme_editor_scroll")
@@ -604,6 +626,13 @@ pub fn show_editor(
             ui.add_space(64.0);
         });
 
+    if let Some((orig_smooth, orig_raw)) = saved_scroll {
+        ui.ctx().input_mut(|i| {
+            i.smooth_scroll_delta = orig_smooth;
+            i.raw_scroll_delta = orig_raw;
+        });
+    }
+
     ui.ctx()
         .data_mut(|d| d.insert_temp(multi_click_id, multi_click));
 
@@ -627,6 +656,7 @@ pub fn show_editor(
             content_height: scroll_out.content_size.y,
             viewport_height: scroll_out.inner_rect.height(),
             scroll_y: scroll_out.state.offset.y,
+            scroll_speed: config.scroll_speed,
             caret_char: caret_range.map(|cr| cr.primary.index),
             popup_open,
         };
@@ -1418,5 +1448,63 @@ mod tests {
         let same = extend_multi_click_range(anchor, (10, 15));
         assert_eq!(same.secondary.index, 10);
         assert_eq!(same.primary.index, 15);
+    }
+
+    #[test]
+    fn scroll_speed_scales_scroll_area_offset() {
+        let run_with_speed = |speed: f32| -> f32 {
+            let ctx = egui::Context::default();
+            let mut last_offset = 0.0_f32;
+            for frame in 0..3 {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0))),
+                    time: Some(frame as f64 * 0.016),
+                    ..Default::default()
+                };
+                raw.events.push(Event::PointerMoved(Pos2::new(200.0, 200.0)));
+                if frame == 1 {
+                    raw.events.push(Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, -3.0),
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let region = ui.available_rect_before_wrap();
+                        let mut saved = None;
+                        ctx.input_mut(|i| {
+                            saved = Some((i.smooth_scroll_delta, i.raw_scroll_delta));
+                            i.smooth_scroll_delta.y *= speed;
+                            i.raw_scroll_delta.y *= speed;
+                        });
+                        let out = ScrollArea::vertical()
+                            .id_salt("test_scroll_speed")
+                            .show(ui, |ui| {
+                                ui.allocate_exact_size(
+                                    Vec2::new(region.width(), 3000.0),
+                                    Sense::hover(),
+                                );
+                            });
+                        if let Some((s, r)) = saved {
+                            ctx.input_mut(|i| {
+                                i.smooth_scroll_delta = s;
+                                i.raw_scroll_delta = r;
+                            });
+                        }
+                        last_offset = out.state.offset.y;
+                    });
+                });
+            }
+            last_offset
+        };
+
+        let normal = run_with_speed(1.0);
+        let fast = run_with_speed(3.0);
+        assert!(normal > 0.0, "expected positive scroll offset at 1.0x, got {normal}");
+        assert!(
+            fast > normal * 2.2,
+            "expected 3.0x scroll speed ({fast}) to be much larger than 1.0x ({normal})"
+        );
     }
 }

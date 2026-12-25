@@ -191,5 +191,40 @@ Finally (small update), let's link to https://unlicense.org/ for the Unlicense (
 
 
 Very nice. Can we also make it so holding CTRL + scrolling up/down *also* performs the zoom in/out actions?
+
+
+
+
+Good work. One small (unrelated) change: In the bottom right corner, we list out line and syllable counts. Let's also list out word counts, so it's line, word, syllable and rhyme counts (and let's make sure we are listing out the full word "lines" "words" etc. where pluralization of the word occurs when > 1 and == 0). When talking about rhyme counts, it's just the number of rhymes that are underlined by the active engine profile (will either count phrases+words or just words, depending on profile selection).
+
+Can we also create a settings popup page (should be a button on the bottom bar, between Engine and Help)? I want this settings page to control things the user won't be changing often, which for now should be the font family and the scroll speed (of the scrollbar). These settings should maintain between sessions (so they should also live under local configs we are already using).
+
+
+
+
+
+A couple things based on that work:
+* Ensure the settings button is in theme with the rest of the bottom bar (should look like Engine and Help, whereas it currently does not)
+* When adjusting the scroll speed, it doesn't seem to actually change the speed at which the scrollbar moves. Let's double check that work?
+* On second thought, when viewing the counts in the bottom right, making it the full word instead of abbreviations makes that section rather long. Let's instead change it back to abbreviations (but only use a capital letter for the word, so L for lines and W for words), and if the user hovers over that section there should be a tooltip popup that displays the same counts but with the full words instead.
+
+
+
+
+
+
+Nice work. Let's just change the settings page one more time, so the fonts are a dropdown rather than radio buttons. Also, the reset defaults button seems to have different sizing/spacing than the close button on the settings page, so let's fix that too.
+
+Remove the tooltip from the settings button in the bottom bar (let's just leave the tooltips for the items on the righthand side -- everything right of `Help`).
+
+
+
+
+On second thought, let's also display the font size in the settings page (under the font family) with the appearance of a scrollbar option (and the pixel size to the right rather than a X modifier) in the same style as the scroll speed below it. While the user can still manipulate the font via shortcuts, this will give them the visual display of the font size (and reset to defaults should also reset font size).
+
+
+
+
+
 ===
 

@@ -93,11 +93,42 @@ impl RhymeProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditorFontFamily {
+    SansSerif,
+    Monospace,
+    SystemSerif,
+    SystemSans,
+    SystemMono,
+}
+
+impl EditorFontFamily {
+    pub const ALL: [Self; 5] = [
+        Self::SansSerif,
+        Self::Monospace,
+        Self::SystemSerif,
+        Self::SystemSans,
+        Self::SystemMono,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SansSerif => "Sans-Serif (Built-in)",
+            Self::Monospace => "Monospace (Built-in)",
+            Self::SystemSerif => "Serif (Literary)",
+            Self::SystemSans => "System Sans",
+            Self::SystemMono => "System Monospace",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ThemeMode,
+    pub font_family: EditorFontFamily,
     pub font_size: f32,
+    pub scroll_speed: f32,
     pub show_line_syllables: bool,
     pub word_syllable_mode: WordSyllableMode,
     pub rhyme_scope: RhymeScope,
@@ -111,7 +142,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
+            font_family: EditorFontFamily::SansSerif,
             font_size: 20.0,
+            scroll_speed: 1.0,
             show_line_syllables: true,
             word_syllable_mode: WordSyllableMode::Inline,
             rhyme_scope: RhymeScope::Stanza,
@@ -127,6 +160,9 @@ impl AppConfig {
     pub const MIN_FONT_SIZE: f32 = 13.0;
     pub const MAX_FONT_SIZE: f32 = 34.0;
     pub const DEFAULT_FONT_SIZE: f32 = 20.0;
+    pub const MIN_SCROLL_SPEED: f32 = 0.25;
+    pub const MAX_SCROLL_SPEED: f32 = 4.0;
+    pub const DEFAULT_SCROLL_SPEED: f32 = 1.0;
 
     fn config_path() -> Option<PathBuf> {
         let dirs = ProjectDirs::from("io", "syllarhyme", "SyllaRhyme")?;
@@ -159,6 +195,9 @@ impl AppConfig {
         cfg.font_size = cfg
             .font_size
             .clamp(Self::MIN_FONT_SIZE, Self::MAX_FONT_SIZE);
+        cfg.scroll_speed = cfg
+            .scroll_speed
+            .clamp(Self::MIN_SCROLL_SPEED, Self::MAX_SCROLL_SPEED);
         cfg
     }
 

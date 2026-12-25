@@ -12,10 +12,11 @@ use crate::history::UndoHistory;
 use crate::phonetics::overrides::{ImportMode, RhymeOverrides};
 use crate::phonetics::tokenizer::{normalize_word, tokenize_document};
 use crate::phonetics::{DocumentAnalysis, PhoneticEngine};
-use crate::theme::{Palette, apply_theme};
+use crate::theme::{LoadedEditorFonts, Palette, apply_theme, install_editor_fonts};
 use crate::ui::editor::{EditorAction, show_editor};
 use crate::ui::modals::{
-    show_about_modal, show_documentation_modal, show_release_notes_modal, show_shortcuts_modal,
+    show_about_modal, show_documentation_modal, show_release_notes_modal, show_settings_modal,
+    show_shortcuts_modal,
 };
 use crate::ui::popup::{
     ContextMenuAction, InsertMode, PinnedWordRelation, PopupOutcome, RhymePopupState,
@@ -54,6 +55,7 @@ pub struct SyllaRhymeApp {
     last_window_title: String,
 
     config: AppConfig,
+    loaded_fonts: LoadedEditorFonts,
     overrides: RhymeOverrides,
     engine: PhoneticEngine,
     analysis: DocumentAnalysis,
@@ -74,6 +76,7 @@ pub struct SyllaRhymeApp {
     unsaved_dialog_focus: usize,
     unsaved_dialog_opened_this_frame: bool,
     reset_modal_profile: Option<RhymeProfile>,
+    show_settings: bool,
     show_documentation: bool,
     show_shortcuts: bool,
     show_about: bool,
@@ -89,8 +92,9 @@ pub struct SyllaRhymeApp {
 }
 
 impl SyllaRhymeApp {
-    pub fn new(initial_file: Option<PathBuf>) -> Self {
+    pub fn new(ctx: &egui::Context, initial_file: Option<PathBuf>) -> Self {
         let config = AppConfig::load();
+        let loaded_fonts = install_editor_fonts(ctx);
         let overrides = RhymeOverrides::load();
         let mut engine = PhoneticEngine::new();
         let mut text = String::new();
@@ -138,6 +142,7 @@ impl SyllaRhymeApp {
             is_dirty: false,
             last_window_title: String::new(),
             config,
+            loaded_fonts,
             overrides,
             engine,
             analysis,
@@ -155,6 +160,7 @@ impl SyllaRhymeApp {
             unsaved_dialog_focus: 0,
             unsaved_dialog_opened_this_frame: false,
             reset_modal_profile: None,
+            show_settings: false,
             show_documentation: false,
             show_shortcuts: false,
             show_about: false,
@@ -1111,6 +1117,7 @@ impl eframe::App for SyllaRhymeApp {
         // 2. Global keyboard shortcuts (Ctrl+Z/Y, Ctrl+Space, file ops, zoom, toggles).
         let any_modal_open = self.pending_confirm.is_some()
             || self.reset_modal_profile.is_some()
+            || self.show_settings
             || self.show_documentation
             || self.show_shortcuts
             || self.show_about
@@ -1154,9 +1161,19 @@ impl eframe::App for SyllaRhymeApp {
             StatusBarAction::Undo => self.perform_undo(),
             StatusBarAction::Redo => self.perform_redo(),
             StatusBarAction::LoadExample => self.request_action(PendingAction::LoadExample),
+            StatusBarAction::OpenSettings => {
+                self.rhyme_popup = None;
+                self.context_menu = None;
+                self.show_documentation = false;
+                self.show_shortcuts = false;
+                self.show_about = false;
+                self.show_release_notes = false;
+                self.show_settings = true;
+            }
             StatusBarAction::OpenDocumentation => {
                 self.rhyme_popup = None;
                 self.context_menu = None;
+                self.show_settings = false;
                 self.show_shortcuts = false;
                 self.show_about = false;
                 self.show_release_notes = false;
@@ -1165,6 +1182,7 @@ impl eframe::App for SyllaRhymeApp {
             StatusBarAction::OpenShortcuts => {
                 self.rhyme_popup = None;
                 self.context_menu = None;
+                self.show_settings = false;
                 self.show_documentation = false;
                 self.show_about = false;
                 self.show_release_notes = false;
@@ -1173,6 +1191,7 @@ impl eframe::App for SyllaRhymeApp {
             StatusBarAction::OpenAbout => {
                 self.rhyme_popup = None;
                 self.context_menu = None;
+                self.show_settings = false;
                 self.show_documentation = false;
                 self.show_shortcuts = false;
                 self.show_release_notes = false;
@@ -1181,6 +1200,7 @@ impl eframe::App for SyllaRhymeApp {
             StatusBarAction::OpenReleaseNotes => {
                 self.rhyme_popup = None;
                 self.context_menu = None;
+                self.show_settings = false;
                 self.show_documentation = false;
                 self.show_shortcuts = false;
                 self.show_about = false;
@@ -1215,6 +1235,7 @@ impl eframe::App for SyllaRhymeApp {
             || self.context_menu.is_some()
             || self.reset_modal_profile.is_some()
             || self.pending_confirm.is_some()
+            || self.show_settings
             || self.show_documentation
             || self.show_shortcuts
             || self.show_about
@@ -1228,6 +1249,7 @@ impl eframe::App for SyllaRhymeApp {
                     &mut self.text,
                     &self.analysis,
                     &self.config,
+                    &self.loaded_fonts,
                     &palette,
                     pinned_idx,
                     self.last_caret,
@@ -1397,9 +1419,22 @@ impl eframe::App for SyllaRhymeApp {
             self.rhyme_popup = slot;
         }
 
-        // 7. Modals (unsaved changes, reset rhyme overrides, Documentation, Shortcuts, About, Release Notes).
+        // 7. Modals (unsaved changes, reset rhyme overrides, Settings, Documentation, Shortcuts, About, Release Notes).
         self.show_unsaved_dialog(ctx, &palette);
         self.show_reset_overrides_modal(ctx, &palette);
+        let settings_was_open = self.show_settings;
+        if show_settings_modal(
+            ctx,
+            &mut self.show_settings,
+            &mut self.config,
+            &self.loaded_fonts,
+            &palette,
+        ) {
+            self.config.save();
+        }
+        if settings_was_open && !self.show_settings {
+            self.request_editor_focus = true;
+        }
         let docs_was_open = self.show_documentation;
         show_documentation_modal(ctx, &mut self.show_documentation, &palette);
         if docs_was_open && !self.show_documentation {

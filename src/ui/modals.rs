@@ -1,9 +1,10 @@
 use eframe::egui::{
-    self, Align2, ColorImage, CornerRadius, Frame, Id, Key, Modifiers, ScrollArea, Stroke,
+    self, Align2, ColorImage, CornerRadius, FontId, Frame, Id, Key, Modifiers, ScrollArea, Stroke,
     TextureHandle, TextureOptions, Vec2, Window,
 };
 
-use crate::theme::{Palette, load_app_icon_rgba};
+use crate::config::{AppConfig, EditorFontFamily};
+use crate::theme::{LoadedEditorFonts, Palette, load_app_icon_rgba};
 
 const REPO_URL: &str = "https://github.com/illutari/SyllaRhyme";
 const CREATOR_URL: &str = "https://illutari.xyz/";
@@ -40,6 +41,285 @@ fn modal_frame(ctx: &egui::Context, palette: &Palette) -> Frame {
         .stroke(Stroke::new(1.0_f32, palette.hairline))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::same(16))
+}
+
+/// Modal popup for persistent low-frequency preferences (editor font family & scroll speed).
+/// Returns `true` if any configuration value changed.
+pub fn show_settings_modal(
+    ctx: &egui::Context,
+    open: &mut bool,
+    config: &mut AppConfig,
+    loaded_fonts: &LoadedEditorFonts,
+    palette: &Palette,
+) -> bool {
+    if !*open {
+        return false;
+    }
+
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        *open = false;
+        return false;
+    }
+
+    let (win_w, win_h, max_w, max_h) = clamped_modal_bounds(ctx, 460.0, 500.0);
+    let scroll_h = (win_h - 130.0).max(80.0);
+    let mut changed = false;
+    let mut close_clicked = false;
+
+    Window::new("Settings")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, -14.0])
+        .constrain_to(ctx.content_rect().shrink(6.0))
+        .max_width(max_w)
+        .max_height(max_h)
+        .frame(modal_frame(ctx, palette))
+        .show(ctx, |ui| {
+            ui.set_width((win_w - 32.0).max(200.0));
+
+            ui.label(
+                egui::RichText::new("Editor Preferences")
+                    .strong()
+                    .size(15.0)
+                    .color(palette.text_primary),
+            );
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ScrollArea::vertical()
+                .id_salt("syllarhyme_settings_scroll")
+                .max_height(scroll_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    // 1. Font Family (dropdown)
+                    ui.label(
+                        egui::RichText::new("Font Family")
+                            .strong()
+                            .size(13.0)
+                            .color(palette.accent),
+                    );
+                    ui.add_space(4.0);
+
+                    let selected_text = match loaded_fonts.loaded_label(config.font_family) {
+                        Some(name) => format!("{} — {name}", config.font_family.label()),
+                        None => config.font_family.label().to_string(),
+                    };
+                    egui::ComboBox::from_id_salt("syllarhyme_font_family_combo")
+                        .width(ui.available_width())
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            for family in EditorFontFamily::ALL {
+                                let detected = loaded_fonts.loaded_label(family);
+                                let is_available = detected.is_some();
+                                let entry_label = match detected {
+                                    Some(name) => format!("{} — {name}", family.label()),
+                                    None => format!("{} — not found on system", family.label()),
+                                };
+                                let resp = ui.add_enabled(
+                                    is_available,
+                                    egui::Button::selectable(
+                                        config.font_family == family,
+                                        entry_label,
+                                    ),
+                                );
+                                if resp.clicked() && config.font_family != family {
+                                    config.font_family = family;
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                    ui.add_space(10.0);
+
+                    // 2. Font Size
+                    ui.label(
+                        egui::RichText::new("Font Size")
+                            .strong()
+                            .size(13.0)
+                            .color(palette.accent),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Also adjustable anytime with Ctrl+= / Ctrl+- / Ctrl+Scroll (Ctrl+0 resets).",
+                        )
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    );
+                    ui.add_space(6.0);
+
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut config.font_size,
+                                AppConfig::MIN_FONT_SIZE..=AppConfig::MAX_FONT_SIZE,
+                            )
+                            .step_by(0.5)
+                            .suffix(" px"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Presets:")
+                                .size(11.5)
+                                .color(palette.text_muted),
+                        );
+                        for preset in [14.0_f32, 18.0, 20.0, 24.0, 30.0] {
+                            let active = (config.font_size - preset).abs() < 0.3;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(format!("{preset:.0} px"))
+                                    .size(11.0)
+                                    .color(if active {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_muted
+                                    }),
+                            )
+                            .fill(if active {
+                                palette.popup_selected_bg
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::new(1.0_f32, palette.hairline))
+                            .corner_radius(CornerRadius::same(4));
+                            if ui.add(btn).clicked() {
+                                config.font_size = preset;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    // Live font family & size preview card.
+                    let preview_font = FontId::new(
+                        config.font_size,
+                        loaded_fonts.resolve_family(config.font_family),
+                    );
+                    Frame::new()
+                        .fill(palette.canvas_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.hairline))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("Blood dripping on my face")
+                                    .font(preview_font.clone())
+                                    .color(palette.text_primary),
+                            );
+                            ui.label(
+                                egui::RichText::new("Now slipping on my pace")
+                                    .font(preview_font)
+                                    .color(palette.text_primary),
+                            );
+                        });
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    // 3. Scroll Speed
+                    ui.label(
+                        egui::RichText::new("Scroll Speed")
+                            .strong()
+                            .size(13.0)
+                            .color(palette.accent),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Multiplier for mouse-wheel & trackpad scrolling over the editor, minimap, and scrollbar.",
+                        )
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    );
+                    ui.add_space(6.0);
+
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut config.scroll_speed,
+                                AppConfig::MIN_SCROLL_SPEED..=AppConfig::MAX_SCROLL_SPEED,
+                            )
+                            .step_by(0.05)
+                            .suffix("x"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Presets:")
+                                .size(11.5)
+                                .color(palette.text_muted),
+                        );
+                        for preset in [0.5_f32, 1.0, 1.5, 2.0, 3.0] {
+                            let active = (config.scroll_speed - preset).abs() < 0.03;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(format!("{preset:.1}x"))
+                                    .size(11.0)
+                                    .color(if active {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_muted
+                                    }),
+                            )
+                            .fill(if active {
+                                palette.popup_selected_bg
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::new(1.0_f32, palette.hairline))
+                            .corner_radius(CornerRadius::same(4));
+                            if ui.add(btn).clicked() {
+                                config.scroll_speed = preset;
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let reset_btn = egui::Button::new("Reset Defaults")
+                    .min_size(Vec2::new(108.0, 26.0))
+                    .corner_radius(CornerRadius::same(5));
+                if ui
+                    .add(reset_btn)
+                    .on_hover_text("Restore Sans-Serif font, 20 px size, and 1.0x scroll speed")
+                    .clicked()
+                {
+                    config.font_family = EditorFontFamily::SansSerif;
+                    config.font_size = AppConfig::DEFAULT_FONT_SIZE;
+                    config.scroll_speed = AppConfig::DEFAULT_SCROLL_SPEED;
+                    changed = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close_btn = egui::Button::new("Close")
+                        .min_size(Vec2::new(108.0, 26.0))
+                        .corner_radius(CornerRadius::same(5));
+                    if ui.add(close_btn).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        });
+
+    if close_clicked {
+        *open = false;
+    }
+
+    changed
 }
 
 /// Modal popup displaying app details, author credits, and clickable project links.

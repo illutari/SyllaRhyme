@@ -19,6 +19,8 @@ pub enum StatusBarAction {
     Undo,
     Redo,
     LoadExample,
+    OpenDocumentation,
+    OpenShortcuts,
     OpenAbout,
     OpenReleaseNotes,
     ClearPin,
@@ -193,13 +195,22 @@ pub fn show_status_bar(
                     },
                 );
 
-                // Help / Info menu (Release Notes + About SyllaRhyme).
+                // Help / Info menu (Documentation, Shortcuts, Release Notes, About).
                 ui.menu_button(
                     egui::RichText::new("Help")
                         .size(11.5)
                         .color(palette.text_muted),
                     |ui| {
                         ui.set_min_width(180.0);
+                        if ui.button("Documentation").clicked() {
+                            action = StatusBarAction::OpenDocumentation;
+                            ui.close();
+                        }
+                        if ui.button("Shortcuts").clicked() {
+                            action = StatusBarAction::OpenShortcuts;
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Release Notes").clicked() {
                             action = StatusBarAction::OpenReleaseNotes;
                             ui.close();

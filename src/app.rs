@@ -14,7 +14,9 @@ use crate::phonetics::tokenizer::{normalize_word, tokenize_document};
 use crate::phonetics::{DocumentAnalysis, PhoneticEngine};
 use crate::theme::{Palette, apply_theme};
 use crate::ui::editor::{EditorAction, show_editor};
-use crate::ui::modals::{show_about_modal, show_release_notes_modal};
+use crate::ui::modals::{
+    show_about_modal, show_documentation_modal, show_release_notes_modal, show_shortcuts_modal,
+};
 use crate::ui::popup::{
     ContextMenuAction, InsertMode, PinnedWordRelation, PopupOutcome, RhymePopupState,
     WordContextMenu, fallback_anchor, handle_popup_keyboard, show_rhyme_popup,
@@ -72,6 +74,8 @@ pub struct SyllaRhymeApp {
     unsaved_dialog_focus: usize,
     unsaved_dialog_opened_this_frame: bool,
     reset_modal_profile: Option<RhymeProfile>,
+    show_documentation: bool,
+    show_shortcuts: bool,
     show_about: bool,
     show_release_notes: bool,
     allow_close: bool,
@@ -151,6 +155,8 @@ impl SyllaRhymeApp {
             unsaved_dialog_focus: 0,
             unsaved_dialog_opened_this_frame: false,
             reset_modal_profile: None,
+            show_documentation: false,
+            show_shortcuts: false,
             show_about: false,
             show_release_notes: false,
             allow_close: false,
@@ -616,6 +622,34 @@ impl SyllaRhymeApp {
                 self.config.font_size = AppConfig::DEFAULT_FONT_SIZE;
                 config_changed = true;
             }
+            let zoom = input.zoom_delta();
+            if (zoom - 1.0).abs() > 0.001 {
+                let delta_pt = (zoom.ln() * 8.0).clamp(-2.0, 2.0);
+                let next = (self.config.font_size + delta_pt)
+                    .clamp(AppConfig::MIN_FONT_SIZE, AppConfig::MAX_FONT_SIZE);
+                if (next - self.config.font_size).abs() > 0.005 {
+                    self.config.font_size = next;
+                    config_changed = true;
+                }
+                input.smooth_scroll_delta = egui::Vec2::ZERO;
+                input.raw_scroll_delta = egui::Vec2::ZERO;
+            } else if (input.modifiers.command || input.modifiers.ctrl)
+                && input.raw_scroll_delta.y.abs() > 0.01
+            {
+                let step = if input.raw_scroll_delta.y > 0.0 {
+                    1.5
+                } else {
+                    -1.5
+                };
+                let next = (self.config.font_size + step)
+                    .clamp(AppConfig::MIN_FONT_SIZE, AppConfig::MAX_FONT_SIZE);
+                if (next - self.config.font_size).abs() > 0.005 {
+                    self.config.font_size = next;
+                    config_changed = true;
+                }
+                input.smooth_scroll_delta = egui::Vec2::ZERO;
+                input.raw_scroll_delta = egui::Vec2::ZERO;
+            }
 
             // Display toggles.
             if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::L) {
@@ -858,13 +892,19 @@ impl SyllaRhymeApp {
         };
 
         let stats = self.overrides.stats();
-        let mut close_modal = false;
+        let mut close_modal = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut apply_reset = false;
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 24.0).max(240.0);
+        let max_h = (screen.height() - 56.0).max(190.0);
 
         Window::new("Reset Rhyme Overrides")
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, -14.0])
+            .constrain_to(screen.shrink(6.0))
+            .max_width(max_w)
+            .max_height(max_h)
             .frame(
                 Frame::window(&ctx.style())
                     .fill(palette.popup_bg)
@@ -873,7 +913,8 @@ impl SyllaRhymeApp {
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ctx, |ui| {
-                ui.set_min_width(340.0);
+                ui.set_max_width((max_w - 32.0).max(200.0));
+                ui.set_min_width(340.0_f32.min((max_w - 32.0).max(200.0)));
                 ui.label(format!(
                     "Clear {} custom rhyme rule(s) and {} blocked word(s)?",
                     stats.custom_pairs, stats.blocked_entries
@@ -966,10 +1007,17 @@ impl SyllaRhymeApp {
             None
         };
 
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 24.0).max(240.0);
+        let max_h = (screen.height() - 56.0).max(160.0);
+
         Window::new("Unsaved Changes")
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, -14.0])
+            .constrain_to(screen.shrink(6.0))
+            .max_width(max_w)
+            .max_height(max_h)
             .frame(
                 Frame::window(&ctx.style())
                     .fill(palette.popup_bg)
@@ -1063,6 +1111,8 @@ impl eframe::App for SyllaRhymeApp {
         // 2. Global keyboard shortcuts (Ctrl+Z/Y, Ctrl+Space, file ops, zoom, toggles).
         let any_modal_open = self.pending_confirm.is_some()
             || self.reset_modal_profile.is_some()
+            || self.show_documentation
+            || self.show_shortcuts
             || self.show_about
             || self.show_release_notes;
         if !any_modal_open {
@@ -1104,15 +1154,35 @@ impl eframe::App for SyllaRhymeApp {
             StatusBarAction::Undo => self.perform_undo(),
             StatusBarAction::Redo => self.perform_redo(),
             StatusBarAction::LoadExample => self.request_action(PendingAction::LoadExample),
+            StatusBarAction::OpenDocumentation => {
+                self.rhyme_popup = None;
+                self.context_menu = None;
+                self.show_shortcuts = false;
+                self.show_about = false;
+                self.show_release_notes = false;
+                self.show_documentation = true;
+            }
+            StatusBarAction::OpenShortcuts => {
+                self.rhyme_popup = None;
+                self.context_menu = None;
+                self.show_documentation = false;
+                self.show_about = false;
+                self.show_release_notes = false;
+                self.show_shortcuts = true;
+            }
             StatusBarAction::OpenAbout => {
                 self.rhyme_popup = None;
                 self.context_menu = None;
+                self.show_documentation = false;
+                self.show_shortcuts = false;
                 self.show_release_notes = false;
                 self.show_about = true;
             }
             StatusBarAction::OpenReleaseNotes => {
                 self.rhyme_popup = None;
                 self.context_menu = None;
+                self.show_documentation = false;
+                self.show_shortcuts = false;
                 self.show_about = false;
                 self.show_release_notes = true;
             }
@@ -1145,6 +1215,8 @@ impl eframe::App for SyllaRhymeApp {
             || self.context_menu.is_some()
             || self.reset_modal_profile.is_some()
             || self.pending_confirm.is_some()
+            || self.show_documentation
+            || self.show_shortcuts
             || self.show_about
             || self.show_release_notes;
 
@@ -1325,9 +1397,19 @@ impl eframe::App for SyllaRhymeApp {
             self.rhyme_popup = slot;
         }
 
-        // 7. Modals (unsaved changes, reset rhyme overrides, About, Release Notes).
+        // 7. Modals (unsaved changes, reset rhyme overrides, Documentation, Shortcuts, About, Release Notes).
         self.show_unsaved_dialog(ctx, &palette);
         self.show_reset_overrides_modal(ctx, &palette);
+        let docs_was_open = self.show_documentation;
+        show_documentation_modal(ctx, &mut self.show_documentation, &palette);
+        if docs_was_open && !self.show_documentation {
+            self.request_editor_focus = true;
+        }
+        let shortcuts_was_open = self.show_shortcuts;
+        show_shortcuts_modal(ctx, &mut self.show_shortcuts, &palette);
+        if shortcuts_was_open && !self.show_shortcuts {
+            self.request_editor_focus = true;
+        }
         let about_was_open = self.show_about;
         show_about_modal(ctx, &mut self.show_about, &palette);
         if about_was_open && !self.show_about {

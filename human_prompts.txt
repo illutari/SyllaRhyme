@@ -181,8 +181,15 @@ Oh, and let's try the image generation again since it failed last time.
 
 
 
+I think we might need an additional Help --> Documentation (or keybinds) page that lists out the different features the user can use, and then Help --> Shortcuts for a simple list of the keybinds/shortcuts that are available. Both should be popup pages in the same style as our other help pages (like About).
+
+ALSO, let's make sure that our popup pages (like Release Notes) fit within the larger window (during my testing on Omarchy, if I have SyllaRhyme as a corner window, the Release Notes popup seems to go out of the bounds of the main window so parts get cutoff like the title and close button)
+
+Finally (small update), let's link to https://unlicense.org/ for the Unlicense (for those who don't know what it is/how it works).
 
 
 
+
+Very nice. Can we also make it so holding CTRL + scrolling up/down *also* performs the zoom in/out actions?
 ===
 

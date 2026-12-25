@@ -4,6 +4,8 @@ mod app;
 mod config;
 mod history;
 mod phonetics;
+#[cfg(test)]
+mod screenshot_gen;
 mod theme;
 mod ui;
 

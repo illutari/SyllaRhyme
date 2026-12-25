@@ -586,11 +586,13 @@ pub fn show_documentation_modal(ctx: &egui::Context, open: &mut bool, palette: &
 
                     doc_section(
                         ui,
-                        "Navigation & Editing",
+                        "Navigation, Editing & Settings",
                         &[
                             "Use the **document minimap** beside the vertical scrollbar to click-to-jump, drag-scrub, or scroll through long songs.",
-                            "Double-click (and optionally hold & drag) selects whole words (preserving contractions like `don't` and hyphenated words like `twenty-six`); triple-click (+ drag) selects whole lines.",
-                            "Native Undo (`Ctrl+Z`) and Redo (`Ctrl+Y` / `Ctrl+Shift+Z`) track both typing and rhyme insertions cleanly.",
+                            "Double-click (and optionally hold & drag) selects word-by-word across lines (preserving contractions like `don't` and hyphenated words like `twenty-six`); triple-click (+ drag) selects line-by-line.",
+                            "Native Undo (`Ctrl+Z`) and Redo (`Ctrl+Y` / `Ctrl+Shift+Z`) track both typing and rhyme insertions and clear the unsaved indicator if you undo back to the saved state.",
+                            "Open **Settings** in the bottom bar to choose an editor **Font Family** (built-in or system Serif/Sans/Monospace), adjust **Font Size** (`13–34 px`, also via `Ctrl+=` / `Ctrl+-` / `Ctrl+Scroll`), and tune **Scroll Speed** (`0.25x–4.0x`).",
+                            "Hover over the compact **`L · W · S · R`** counters in the bottom-right corner to view full line, word, syllable, and active-profile underlined rhyme counts.",
                         ],
                         palette,
                     );

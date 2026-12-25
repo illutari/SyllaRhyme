@@ -1,29 +1,31 @@
 # Release Notes
 
-## v0.1.0 — Initial Release
+## v1.0.0 — Initial Release
 
-### Writing & Layout
-- Distraction-free, Omawrite-inspired writing canvas with automatic Dark, Light, and System themes.
-- Centered text sheet with live zoom (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`) and persistent settings.
-- VS Code / Kate style document minimap alongside the vertical scrollbar with click-to-jump, drag scrubbing, mouse-wheel scrolling, and cursor position marker.
-- Native Undo (`Ctrl+Z`) and Redo (`Ctrl+Y` / `Ctrl+Shift+Z`) with word-aware typing coalescing and saved-state tracking.
-- Reliable double-click word selection (preserving contractions like `don't` and hyphenated words like `twenty-six`) and triple-click line selection.
-- Keyboard-navigable Unsaved Changes prompt auto-focused on Save.
+### Core Architecture & Platform
+- Built as a single self-contained native Rust binary (`eframe` / `egui` + `phonetik` + `rfd`) targeting **Linux** (Wayland & X11) and **Windows** with zero runtime network or external asset dependencies.
+- Embedded 126K+ CMU Pronouncing Dictionary, 22.8K frequency-ranked common English lexicon, 150K+ lazily unpacked `enable1` literary dictionary, and compressed 128×128 RGBA application icon.
+- Wayland/Hyprland compositor stability: disabled Linux EGL swap-blocking vsync, suppressed unfocused background caret repaints, cached theme `Visuals` transitions, and added native display refresh-rate pacing (`hyprctl` / `swaymsg` / 60 Hz fallback) to prevent GPU coil whine.
 
-### Syllables & Structure
-- Live line syllable counts in the left gutter (`Ctrl+Shift+L`).
-- Per-word syllable counts with Inline, Hover, and Off display modes (`Ctrl+Shift+W`).
-- Automatic ignoring of `[Verse 1]`, `[Chorus]`, and inline `[...]` section tags (treated as stanza dividers).
-- Offline CMU Pronouncing Dictionary lookup plus prefix-stem, contraction, colloquial (`drippin'`), and English heuristic syllable fallback.
+### Phonetic & Rhyme Analysis Engine
+- Live line and word syllable resolution combining CMUdict lookup, productive prefix-stem stripping, colloquial dropped-`g` normalization, compound hyphenation, contraction coverage, and English heuristic estimation.
+- Bracketed section-tag parser excluding `[Verse]`, `[Chorus]`, and inline `[...]` cues from syllable and rhyme analysis while treating tag-only lines as stanza boundaries.
+- Dual engine profiles: **Phrase + Mosaic** (multi-word phrase extension, mosaic cadence matching, refrain tracking, and orphan-partner merging) and **Classic (Word)**, plus independent **Expanded Dictionary (173K)** and **Highlight Same-Word Rhymes** toggles.
+- Multi-phase phonetic matching supporting pre-liquid schwa equivalence (`cruel`/`tool`), compound unreduced final vowels (`rewind`/`find`), post-vocalic `R` guards (`got`/`heart` excluded; `spark`/`heart` matched), r-colored feminine matches (`worry`/`bury`), feminine flap clustering, and a lazy feminine/polysyllabic vocabulary index for 2+ syllable near and dactylic suffix rhymes (`visually`, `musical`, `mixing`, `doesn't`).
 
-### Rhyme Highlighting & Multi-Word Phrases
-- Stanza-scoped and Document-scoped rhyme highlighting (`Ctrl+Shift+R`) with Slant/Near rhyme toggle.
-- 10 distinct colors combined with 6 underline patterns (Solid, Double, Wave for perfect rhymes; Dashed, Dotted, Dash-Dot for slant rhymes).
-- Two selectable Rhyme Profiles: **Phrase + Mosaic** (continuous multi-word phrase & mosaic rhyme matching) and **Classic (Word)**.
-- Optional **Highlight Same-Word Rhymes** toggle and independent **Expanded Dictionary (173K)** toggle.
-- Refined phonetic matching including pre-liquid schwa equivalence (`cruel`/`tool`), compound unreduced finals (`rewind`/`find`), American English r-colored feminine matches (`worry`/`bury`), and feminine flap clustering.
+### Editor, Navigation & Input
+- Native platform-independent Undo (`Ctrl+Z`) and Redo (`Ctrl+Y` / `Ctrl+Shift+Z`) stack with word-boundary/pause coalescing, discrete programmatic edit checkpoints, caret restoration, and saved-revision dirty tracking.
+- Custom glyph-height caret rendering and native multi-click selection engine supporting double-click (+ drag) word-by-word selection (preserving contractions and hyphenated tokens) and triple-click (+ drag) line-by-line selection with live drag highlighting.
+- Pointer gesture interception for zero-caret-movement `Alt+Click` / `Middle-Click` word pinning and `Right-Click` word context menus, with full single-word and multi-word selection replacement on suggestion acceptance.
+- VS Code / Kate style right-edge document minimap paired with a custom vertical scrollbar featuring 1:1 Galley-mapped micro-text rendering, click-to-jump, drag scrubbing, cursor-line marker, and configurable wheel scroll speed.
 
-### Rhyme Suggestions & Custom Overrides
-- IntelliSense-style rhyme popup (`Ctrl+Space` or right-click) with live typing filter, syllable-count chips, and mosaic/phrase suggestions when a multi-word phrase is selected.
-- Zero-caret-movement **Alt+Click** / **Middle-Click** word pinning and **Right-Click** context menu to suggest, pin, or add/remove custom rhyme pairs on the fly.
-- Persistent per-word ranking (`Alt+Up`/`Alt+Down`), removal (`Del`), and global hiding (`Shift+Del`), plus JSON Export, Merge/Replace Import, automatic backup restore, and Reset to Default.
+### UI, Settings & Customization
+- Calm Omawrite-inspired Dark, Light, and System themes with 10 rhyme colors across 6 underline styles (Solid, Double, Wave for perfect rhymes; Dashed, Dotted, Dash-Dot for slant/near rhymes) and hover rhyme-family spotlighting.
+- IntelliSense-style rhyme suggestion popup (`Ctrl+Space` or right-click) with live text filtering, syllable-count chips, phrase/mosaic synthesis for multi-word selections, and keyboard-gated scrolling.
+- Persistent **Settings** dialog (Font Family dropdown with cross-platform system Serif/Sans/Monospace discovery and live preview, Font Size slider/presets, Scroll Speed `0.25x`–`4.0x` multiplier, and Reset Defaults) plus `Ctrl+=` / `Ctrl+-` / `Ctrl+Scroll` / `Ctrl+0` zoom.
+- Compact bottom-right `L · W · S · R` live counters (lines, words, syllables, and active-profile underlined rhymes) with a full pluralized hover tooltip.
+- Responsive viewport-clamped modals for **Settings**, **Documentation**, **Shortcuts**, **Release Notes**, **About SyllaRhyme**, **Reset Overrides**, and keyboard-navigable **Unsaved Changes** confirmation.
+
+### Data & Persistence
+- Persistent JSON user configuration (`config.json`) and custom rhyme overrides (`rhyme_overrides.json`) storing per-word rank boosts/demotions, custom rhyme pairs, per-target removals, and global blocks.
+- Built-in JSON Export, Merge/Replace Import, automatic pre-reset/pre-import backup (`Restore Last Backup`), and Reset to Default.

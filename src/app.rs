@@ -175,6 +175,137 @@ impl SyllaRhymeApp {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn configure_for_screenshot(
+        &mut self,
+        theme: crate::config::ThemeMode,
+        profile: RhymeProfile,
+        font_family: crate::config::EditorFontFamily,
+        font_size: f32,
+        same_word: bool,
+    ) {
+        self.config.theme = theme;
+        self.config.rhyme_profile = profile;
+        self.config.font_family = font_family;
+        self.config.font_size = font_size;
+        self.config.show_line_syllables = true;
+        self.config.word_syllable_mode = crate::config::WordSyllableMode::Inline;
+        self.config.rhyme_scope = crate::phonetics::rhymes::RhymeScope::Stanza;
+        self.config.include_slant_rhymes = true;
+        self.config.highlight_same_word_rhymes = same_word;
+        self.config.expanded_dictionary = false;
+        self.analysis_dirty = true;
+        self.applied_dark_theme = None;
+        self.status_toast = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.min_frame_time = Duration::ZERO;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_settings_for_screenshot(&mut self, open: bool) {
+        self.show_settings = open;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_word_for_screenshot(&mut self, needle: &str) {
+        self.ensure_analysis_fresh();
+        if let Some(idx) = self
+            .analysis
+            .words
+            .iter()
+            .position(|w| w.token.normalized == needle)
+        {
+            self.pinned_target = None;
+            self.toggle_pin_word_idx(idx);
+            self.status_toast = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_popup_for_screenshot(
+        &mut self,
+        ctx: &egui::Context,
+        target_word: &str,
+        anchor: egui::Pos2,
+        selected_idx: usize,
+    ) {
+        self.ensure_analysis_fresh();
+        let caret_char = self.text.chars().count();
+        self.open_popup_for_word(
+            ctx,
+            target_word.to_string(),
+            None,
+            "pinned",
+            InsertMode::InsertAtCaret { caret_char },
+        );
+        if let Some(p) = self.rhyme_popup.as_mut() {
+            p.anchor_pos = anchor;
+            p.selected_idx = selected_idx;
+            p.opened_this_frame = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_context_menu_for_screenshot(
+        &mut self,
+        word_needle: &str,
+        screen_pos: egui::Pos2,
+    ) {
+        self.ensure_analysis_fresh();
+        if let Some((word_idx, word)) = self
+            .analysis
+            .words
+            .iter()
+            .enumerate()
+            .find(|(_, w)| w.token.normalized == word_needle)
+            .map(|(i, w)| (i, w.clone()))
+        {
+            let pinned_relation = self.pinned_target.as_ref().and_then(|pinned| {
+                if pinned.normalized == word.token.normalized {
+                    return None;
+                }
+                let currently_rhymes = self
+                    .engine
+                    .classify_rhyme_pair(
+                        &pinned.raw_word,
+                        &word.token.raw,
+                        &self.overrides,
+                        self.config.include_slant_rhymes,
+                    )
+                    .is_some();
+                let suggested_kind = self
+                    .engine
+                    .estimate_rhyme_kind(&pinned.raw_word, &word.token.raw);
+                Some(PinnedWordRelation {
+                    pinned_raw: pinned.raw_word.clone(),
+                    currently_rhymes,
+                    suggested_kind,
+                })
+            });
+            self.rhyme_popup = None;
+            self.context_menu = Some(WordContextMenu {
+                word_idx,
+                raw_word: word.token.raw,
+                syllables: word.syllables,
+                stress_display: word.stress_display,
+                pinned_relation,
+                screen_pos,
+                opened_this_frame: false,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_popups_for_screenshot(&mut self) {
+        self.rhyme_popup = None;
+        self.context_menu = None;
+        self.pinned_target = None;
+        self.show_settings = false;
+        self.status_toast = None;
+    }
+
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
     }
@@ -1088,8 +1219,8 @@ impl SyllaRhymeApp {
     }
 }
 
-impl eframe::App for SyllaRhymeApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl SyllaRhymeApp {
+    pub(crate) fn update_ui(&mut self, ctx: &egui::Context) {
         // Intercept window close button if there are unsaved changes.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.is_dirty {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -1469,6 +1600,12 @@ impl eframe::App for SyllaRhymeApp {
             }
             self.last_frame_end = Some(Instant::now());
         }
+    }
+}
+
+impl eframe::App for SyllaRhymeApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
     }
 }
 

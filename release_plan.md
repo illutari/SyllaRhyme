@@ -10,7 +10,7 @@ SyllaRhyme compiles to a single, self-contained Rust executable (~15 MB release 
 
 1. **Portable builds** (extract & run anywhere, no installation required).
 2. **Native installer / package builds** (app launcher / Start Menu shortcuts, icon integration, clean uninstall).
-3. **Automated GitHub Releases** driven by version tags (e.g. `v0.1.0`) and [CHANGELOG.md](CHANGELOG.md).
+3. **Automated GitHub Releases** driven by version tags (e.g. `v1.0.0`) and [CHANGELOG.md](CHANGELOG.md).
 
 ### Target Artifacts per Release Tag
 
@@ -55,11 +55,11 @@ A critical distinction when choosing installers vs. an in-app updater:
 ## 4. Recommended Implementation Checklist (When Ready)
 
 ### Step A — App Icon & Metadata Integration
-- Finalize app icon choice (`assets/icons/`):
-  - `syllarhyme.png` (512×512), `syllarhyme_256.png`, `syllarhyme_64.png`, `syllarhyme.ico`.
-- Embed runtime window icon via `egui::ViewportBuilder::with_icon(...)` in `src/main.rs`.
-- Add `build.rs` with `winresource` (Windows target only) so `syllarhyme.exe` displays the icon and version metadata in Windows Explorer & Taskbar.
-- Add Linux desktop integration file `packaging/linux/syllarhyme.desktop` (`StartupWMClass=syllarhyme` matching `.with_app_id("syllarhyme")`).
+- [x] Finalize app icon choice (`assets/icons/`):
+  - `syllarhyme.png` (512×512), `syllarhyme_256.png`, `syllarhyme_64.png`, `syllarhyme.ico`, and embedded `syllarhyme_128_rgba.gz`.
+- [x] Bump `Cargo.toml` metadata (`version = "1.0.0"`, `license = "Unlicense"`, author/repo/homepage) and embed runtime window icon via `egui::ViewportBuilder::with_icon(...)` in `src/main.rs` (plus About modal icon).
+- [ ] Add `build.rs` with `winresource` (Windows target only) so `syllarhyme.exe` displays the `.ico` icon and version metadata in Windows Explorer & Taskbar.
+- [ ] Add Linux desktop integration file `packaging/linux/syllarhyme.desktop` (`StartupWMClass=syllarhyme` matching `.with_app_id("syllarhyme")`).
 
 ### Step B — Packaging Definitions
 - **Portable mode (optional enhancement)**: Support a `portable` marker file (or `--portable` flag) next to the executable so portable users can optionally keep `config.json` and `rhyme_overrides.json` alongside the binary.

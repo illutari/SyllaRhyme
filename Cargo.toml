@@ -1,6 +1,6 @@
 [package]
 name = "syllarhyme"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 authors = ["Illutari"]
 description = "A distraction-free Rust note editor with live syllable counting and rhyme detection/suggestions"
